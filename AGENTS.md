@@ -2,7 +2,7 @@
 
 ### Issue tracker
 
-Issues 放在 GitHub Issues(xifan2333/rillwm),通过 `gh` CLI 操作。See `docs/agents/issue-tracker.md`.
+Issues 放在 GitHub Issues(xifan2333/paddy),通过 `gh` CLI 操作。See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

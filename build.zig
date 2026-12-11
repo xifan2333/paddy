@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     const wayland = b.createModule(.{ .root_source_file = scanner.result });
 
     const exe = b.addExecutable(.{
-        .name = "rillwm",
+        .name = "paddy",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = target,
