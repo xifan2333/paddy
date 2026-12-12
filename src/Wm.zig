@@ -8,8 +8,10 @@ const river = wayland.client.river;
 const command = @import("command.zig");
 const Layout = @import("Layout.zig");
 const Output = @import("Output.zig");
+const OutputWorkspaces = @import("Workspace.zig");
 const Rule = @import("Rule.zig");
 const Seat = @import("Seat.zig");
+const Status = @import("Status.zig");
 const Window = @import("Window.zig");
 
 const Wm = @This();
@@ -63,6 +65,8 @@ obj: *river.WindowManagerV1,
 wm_version: u32,
 xkb_bindings: *river.XkbBindingsV1,
 layer_shell: ?*river.LayerShellV1,
+workspace_manager: ?*river.WorkspaceManagerV1,
+broadcaster: Status.Broadcaster = undefined,
 
 outputs: wl.list.Head(Output, .link) = undefined,
 windows: wl.list.Head(Window, .link) = undefined,
@@ -111,6 +115,7 @@ pub fn init(
     wm_version: u32,
     xkb_bindings: *river.XkbBindingsV1,
     layer_shell: ?*river.LayerShellV1,
+    workspace_manager: ?*river.WorkspaceManagerV1,
 ) !void {
     wm.* = .{
         .gpa = gpa,
@@ -121,6 +126,8 @@ pub fn init(
         .wm_version = wm_version,
         .xkb_bindings = xkb_bindings,
         .layer_shell = layer_shell,
+        .workspace_manager = workspace_manager,
+        .broadcaster = Status.Broadcaster.init(gpa),
     };
     wm.outputs.init();
     wm.windows.init();
@@ -134,6 +141,7 @@ pub fn init(
 }
 
 pub fn deinit(wm: *Wm) void {
+    wm.broadcaster.deinit();
     while (wm.seats.first()) |s| s.destroy();
     while (wm.windows.first()) |w| w.destroy();
     while (wm.outputs.first()) |o| o.destroy();
@@ -365,7 +373,18 @@ fn manageStart(wm: *Wm) void {
         }
     }
 
-    // 3. Process seat actions, interactions, pointer ops, and bindings sync.
+    // 3. Ensure river-workspace-v1 groups exist and apply pending bar requests.
+    if (wm.workspace_manager) |wsm| {
+        var oit = wm.outputs.iterator(.forward);
+        while (oit.next()) |o| {
+            if (o.workspaces == null) {
+                o.workspaces = OutputWorkspaces.create(wsm, o) catch null;
+            }
+            if (o.workspaces) |ws| ws.applyPendingRequests();
+        }
+    }
+
+    // 4. Process seat actions, interactions, pointer ops, and bindings sync.
     {
         var sit = wm.seats.iterator(.forward);
         while (sit.next()) |s| {
@@ -374,25 +393,34 @@ fn manageStart(wm: *Wm) void {
         }
     }
 
-    // 4. Arrange tiled windows on each output.
+    // 5. Arrange tiled windows on each output.
     {
         var oit = wm.outputs.iterator(.forward);
         while (oit.next()) |o| o.arrange();
     }
 
-    // 5. Propose window dimensions and apply capabilities/rules/fullscreen/close.
+    // 6. Propose window dimensions and apply capabilities/rules/fullscreen/close.
     {
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| w.manage();
     }
 
-    // 6. Reconcile seat focus after tag/window changes.
+    // 7. Reconcile seat focus after tag/window changes.
     {
         var sit = wm.seats.iterator(.forward);
         while (sit.next()) |s| s.focusWindow(null, false);
     }
 
+    // 8. Sync workspace states before committing manage sequence.
+    {
+        var oit = wm.outputs.iterator(.forward);
+        while (oit.next()) |o| {
+            if (o.workspaces) |ws| ws.syncState();
+        }
+    }
+
     wm.obj.manageFinish();
+    wm.broadcaster.broadcastIfChanged(wm);
 }
 
 fn renderStart(wm: *Wm) void {

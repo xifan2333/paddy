@@ -173,6 +173,19 @@ pub fn runClient(
 
     writeAll(fd, payload.items);
 
+    const is_stream = (args.len >= 1 and mem.eql(u8, args[0], "subscribe")) or
+        (args.len >= 2 and mem.eql(u8, args[0], "status") and mem.eql(u8, args[1], "--stream"));
+
+    if (is_stream) {
+        var buf: [2048]u8 = undefined;
+        while (true) {
+            const n = c.read(fd, &buf, buf.len);
+            if (n <= 0) break;
+            try writeFile(io, .stdout, buf[0..@intCast(n)]);
+        }
+        return 0;
+    }
+
     var resp: std.ArrayList(u8) = .empty;
     defer resp.deinit(gpa);
     var buf: [1024]u8 = undefined;

@@ -10,6 +10,7 @@ const Layout = @import("Layout.zig");
 const Output = @import("Output.zig");
 const Rule = @import("Rule.zig");
 const Seat = @import("Seat.zig");
+const Status = @import("Status.zig");
 const Window = @import("Window.zig");
 const Wm = @import("Wm.zig");
 
@@ -90,6 +91,7 @@ const command_table = std.StaticStringMap(Handler).initComptime(.{
     .{ "reload", cmdReload },
     .{ "exit", cmdExit },
     .{ "ping", cmdPing },
+    .{ "status", cmdStatus },
 });
 
 pub fn run(wm: *Wm, seat: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
@@ -1261,6 +1263,11 @@ fn cmdExit(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
 fn cmdPing(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
     out.* = try wm.gpa.dupe(u8, "pong");
+}
+
+fn cmdStatus(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
+    if (args.len > 1) return Error.TooManyArguments;
+    out.* = try Status.formatSnapshot(wm.gpa, wm);
 }
 
 // ============================================================================

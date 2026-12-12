@@ -7,6 +7,7 @@ const river = wayland.client.river;
 
 const command = @import("command.zig");
 const Ipc = @import("Ipc.zig");
+const Status = @import("Status.zig");
 const Wm = @import("Wm.zig");
 
 const Globals = struct {
@@ -14,6 +15,7 @@ const Globals = struct {
     wm_version: u32 = 0,
     xkb_bindings: ?*river.XkbBindingsV1 = null,
     layer_shell: ?*river.LayerShellV1 = null,
+    workspace_manager: ?*river.WorkspaceManagerV1 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -48,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
         globals.wm_version,
         xkb_obj,
         globals.layer_shell,
+        globals.workspace_manager,
     );
     defer wm.deinit();
 
@@ -105,20 +108,35 @@ fn handleIpcConnections(wm: *Wm, ipc: *const Ipc) void {
     var count: usize = 0;
     while (count < 16) : (count += 1) {
         const client_fd = ipc.acceptClient() orelse break;
-        defer _ = c.close(client_fd);
 
         const raw = Ipc.readRequest(wm.gpa, client_fd) catch {
             Ipc.writeResponse(client_fd, false, "read failed");
+            _ = c.close(client_fd);
             continue;
         };
         defer wm.gpa.free(raw);
 
         const tokens = Ipc.parseTokens(wm.gpa, raw) catch {
             Ipc.writeResponse(client_fd, false, "out of memory");
+            _ = c.close(client_fd);
             continue;
         };
         defer wm.gpa.free(tokens);
 
+        const is_subscribe = (tokens.len == 1 and mem.eql(u8, tokens[0], "subscribe")) or
+            (tokens.len == 2 and mem.eql(u8, tokens[0], "status") and mem.eql(u8, tokens[1], "--stream"));
+        if (is_subscribe) {
+            const snap = Status.formatSnapshot(wm.gpa, wm) catch {
+                _ = c.close(client_fd);
+                continue;
+            };
+            defer wm.gpa.free(snap);
+            // Ownership of client_fd transfers to broadcaster.
+            wm.broadcaster.addSubscriber(client_fd, snap);
+            continue;
+        }
+
+        defer _ = c.close(client_fd);
         var out_msg: ?[]u8 = null;
         defer if (out_msg) |m| wm.gpa.free(m);
 
@@ -146,6 +164,8 @@ fn registryListener(registry: *wl.Registry, event: wl.Registry.Event, globals: *
                 globals.xkb_bindings = registry.bind(g.name, river.XkbBindingsV1, @min(g.version, 3)) catch return;
             } else if (mem.orderZ(u8, g.interface, river.LayerShellV1.interface.name) == .eq) {
                 globals.layer_shell = registry.bind(g.name, river.LayerShellV1, @min(g.version, 1)) catch return;
+            } else if (mem.orderZ(u8, g.interface, river.WorkspaceManagerV1.interface.name) == .eq) {
+                globals.workspace_manager = registry.bind(g.name, river.WorkspaceManagerV1, @min(g.version, 1)) catch return;
             }
         },
         .global_remove => {},
@@ -156,5 +176,6 @@ test {
     _ = @import("Layout.zig");
     _ = @import("Ipc.zig");
     _ = @import("Rule.zig");
+    _ = @import("Status.zig");
     _ = @import("command.zig");
 }

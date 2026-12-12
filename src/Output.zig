@@ -5,6 +5,7 @@ const wl = wayland.client.wl;
 const river = wayland.client.river;
 
 const Layout = @import("Layout.zig");
+const OutputWorkspaces = @import("Workspace.zig");
 const Window = @import("Window.zig");
 const Wm = @import("Wm.zig");
 
@@ -22,6 +23,7 @@ wm: *Wm,
 obj: *river.OutputV1,
 wl_output: ?*wl.Output = null,
 layer_shell: ?*river.LayerShellOutputV1 = null,
+workspaces: ?*OutputWorkspaces = null,
 name: ?[]u8 = null,
 
 link: wl.list.Link = undefined,
@@ -84,6 +86,7 @@ pub fn create(wm: *Wm, river_output: *river.OutputV1) !*Output {
 }
 
 pub fn destroy(output: *Output) void {
+    if (output.workspaces) |ws| ws.destroy();
     if (output.name) |n| output.wm.gpa.free(n);
     if (output.layout_script) |s| output.wm.gpa.free(s);
     output.cache_rects.deinit(output.wm.gpa);
