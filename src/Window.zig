@@ -156,26 +156,55 @@ pub fn setFloating(window: *Window, flag: bool) void {
         if (window.output) |out| {
             if (window.isCollapsible()) out.floating_hidden_tags &= ~window.tags;
         }
-        if (window.float_geo == null) {
-            if (window.output) |out| {
-                const area = out.usableArea();
-                const w = if (window.rule_dimensions) |rd| rd.width else @divTrunc(area.width * 2, 3);
-                const h = if (window.rule_dimensions) |rd| rd.height else @divTrunc(area.height * 2, 3);
-                const px = if (window.rule_position) |rp| rp.x else area.x + @divTrunc(area.width - w, 2);
-                const py = if (window.rule_position) |rp| rp.y else area.y + @divTrunc(area.height - h, 2);
-                window.float_geo = .{
-                    .x = px,
-                    .y = py,
-                    .width = @max(1, w),
-                    .height = @max(1, h),
-                };
-            }
-        }
         if (window.float_geo) |fg| {
             window.x = fg.x;
             window.y = fg.y;
             window.position_initialized = true;
+        } else if (window.rule_dimensions) |rd| {
+            if (window.output) |out| {
+                const area = out.usableArea();
+                const px = if (window.rule_position) |rp| rp.x else area.x + @divTrunc(area.width - rd.width, 2);
+                const py = if (window.rule_position) |rp| rp.y else area.y + @divTrunc(area.height - rd.height, 2);
+                window.float_geo = .{
+                    .x = px,
+                    .y = py,
+                    .width = @max(1, rd.width),
+                    .height = @max(1, rd.height),
+                };
+                window.x = px;
+                window.y = py;
+                window.position_initialized = true;
+            }
+        } else {
+            // Let the application negotiate its own natural size via proposeDimensions(0, 0).
+            window.position_initialized = false;
+            window.last_proposed_w = -1;
+            window.last_proposed_h = -1;
         }
+    }
+}
+
+/// Translates a floating window's coordinates when migrating between outputs
+/// and clamps it inside the destination output's usable area.
+pub fn migrateFloatingGeometry(window: *Window, old_area: Layout.Rect, new_area: Layout.Rect) void {
+    if (!window.floating) return;
+    const dx = new_area.x - old_area.x;
+    const dy = new_area.y - old_area.y;
+
+    const w = if (window.float_geo) |fg| fg.width else @max(1, window.width);
+    const h = if (window.float_geo) |fg| fg.height else @max(1, window.height);
+    const raw_x = (if (window.float_geo) |fg| fg.x else window.x) + dx;
+    const raw_y = (if (window.float_geo) |fg| fg.y else window.y) + dy;
+
+    const max_x = @max(new_area.x, new_area.x + new_area.width - w);
+    const max_y = @max(new_area.y, new_area.y + new_area.height - h);
+    const clamped_x = std.math.clamp(raw_x, new_area.x, max_x);
+    const clamped_y = std.math.clamp(raw_y, new_area.y, max_y);
+
+    window.x = clamped_x;
+    window.y = clamped_y;
+    if (window.float_geo != null) {
+        window.float_geo = .{ .x = clamped_x, .y = clamped_y, .width = w, .height = h };
     }
 }
 
@@ -373,7 +402,8 @@ pub fn manage(window: *Window) void {
             window.proposeDimensions(fg.width, fg.height);
         } else if (window.rule_dimensions) |rd| {
             window.proposeDimensions(rd.width, rd.height);
-        } else if (window.width == 0 or window.height == 0) {
+        } else if (!window.position_initialized) {
+            // Propose (0, 0) so the client chooses its own preferred dimensions.
             window.proposeDimensions(0, 0);
         }
     } else {

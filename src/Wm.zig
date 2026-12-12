@@ -318,12 +318,14 @@ fn manageStart(wm: *Wm) void {
                     successor = cand;
                 }
             }
+            const old_area = o.usableArea();
             var migrated_tags: u32 = 0;
             var wit = wm.windows.iterator(.forward);
             while (wit.next()) |w| {
                 if (w.output == o) {
                     migrated_tags |= w.tags;
                     if (successor) |succ| {
+                        w.migrateFloatingGeometry(old_area, succ.usableArea());
                         succ.attachWindow(w, .bottom, null);
                     } else {
                         w.wm_stack_link.remove();
@@ -424,21 +426,26 @@ fn manageStart(wm: *Wm) void {
 }
 
 fn renderStart(wm: *Wm) void {
-    // Render tiled windows first, then floating windows above them.
-    for ([_]bool{ false, true }) |want_floating| {
+    // 1. Render tiled windows first (bottom layer).
+    {
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| {
-            if (w.floating != want_floating) continue;
-            var is_focused = false;
-            var sit = wm.seats.iterator(.forward);
-            while (sit.next()) |s| {
-                if (s.focused == w) {
-                    is_focused = true;
-                    break;
-                }
+            if (w.floating) continue;
+            w.render(wm.isWindowFocused(w));
+        }
+    }
+
+    // 2. Render floating windows above tiled windows in MRU order:
+    //    iterate focus_stack in reverse so oldest is placed first and newest/most-recently-focused is on top.
+    {
+        var oit = wm.outputs.iterator(.forward);
+        while (oit.next()) |o| {
+            var fit = o.focus_stack.iterator(.reverse);
+            while (fit.next()) |w| {
+                if (!w.floating) continue;
+                w.render(wm.isWindowFocused(w));
+                if (w.isVisible()) w.node.placeTop();
             }
-            w.render(is_focused);
-            if (want_floating and w.isVisible()) w.node.placeTop();
         }
     }
 
@@ -446,6 +453,14 @@ fn renderStart(wm: *Wm) void {
     while (sit.next()) |s| s.render();
 
     wm.obj.renderFinish();
+}
+
+fn isWindowFocused(wm: *Wm, w: *Window) bool {
+    var sit = wm.seats.iterator(.forward);
+    while (sit.next()) |s| {
+        if (s.focused == w) return true;
+    }
+    return false;
 }
 
 fn listener(_: *river.WindowManagerV1, event: river.WindowManagerV1.Event, wm: *Wm) void {

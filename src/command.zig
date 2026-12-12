@@ -654,6 +654,7 @@ fn cmdSendToOutput(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) E
     const cur = w.output orelse s.focused_output orelse return;
     if (try findOutputTarget(wm, cur, args[idx])) |dest| {
         if (dest == cur) return;
+        w.migrateFloatingGeometry(cur.usableArea(), dest.usableArea());
         if (current_tags) w.tags = dest.tags;
         dest.attachWindow(w, dest.effectiveAttachMode(), null);
         s.focusWindow(null, false);
