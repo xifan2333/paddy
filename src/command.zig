@@ -35,6 +35,7 @@ const command_table = std.StaticStringMap(Handler).initComptime(.{
     .{ "close", cmdClose },
     .{ "zoom", cmdZoom },
     .{ "toggle-float", cmdToggleFloat },
+    .{ "toggle-floating-views", cmdToggleFloatingViews },
     .{ "toggle-fullscreen", cmdToggleFullscreen },
     .{ "focus-view", cmdFocusView },
     .{ "swap", cmdSwap },
@@ -54,12 +55,17 @@ const command_table = std.StaticStringMap(Handler).initComptime(.{
     // Output actions
     .{ "focus-output", cmdFocusOutput },
     .{ "send-to-output", cmdSendToOutput },
-    // Layout actions (rivertile canonical)
+    // Layout actions (rivertile canonical + paddy extensions)
     .{ "main-location", cmdMainLocation },
     .{ "main-count", cmdMainCount },
     .{ "main-ratio", cmdMainRatio },
+    .{ "stack-ratio", cmdStackRatio },
     .{ "view-padding", cmdViewPadding },
     .{ "outer-padding", cmdOuterPadding },
+    .{ "layout", cmdLayout },
+    .{ "output-layout", cmdOutputLayout },
+    .{ "layout-set", cmdLayoutSet },
+    .{ "layout-timeout", cmdLayoutTimeout },
     // Modes & bindings
     .{ "declare-mode", cmdDeclareMode },
     .{ "enter-mode", cmdEnterMode },
@@ -248,6 +254,46 @@ fn cmdToggleFloat(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Err
     if (s.focused) |w| w.setFloating(!w.floating);
 }
 
+fn cmdToggleFloatingViews(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len > 1) return Error.TooManyArguments;
+    const out = targetOutput(wm, seat) orelse return;
+
+    var has_visible_floating = false;
+    var has_hidden_floating = false;
+    var it = out.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (w.closed or !w.isCollapsible()) continue;
+        if ((w.tags & out.tags) == 0) continue;
+        if ((w.tags & out.floating_hidden_tags) != 0) {
+            has_hidden_floating = true;
+        } else {
+            has_visible_floating = true;
+        }
+    }
+
+    if (has_visible_floating) {
+        out.floating_hidden_tags |= out.tags;
+        if (seat) |s| {
+            // Transfer focus to a visible tiled window if focused was collapsed.
+            if (s.focused) |f| {
+                if (!f.isVisible()) s.focusWindow(null, false);
+            }
+        }
+    } else if (has_hidden_floating) {
+        out.floating_hidden_tags &= ~out.tags;
+        // Focus topmost restored workspace floating window.
+        if (seat) |s| {
+            var fit = out.focus_stack.iterator(.forward);
+            while (fit.next()) |w| {
+                if (w.isCollapsible() and w.isVisible()) {
+                    s.focusWindow(w, false);
+                    break;
+                }
+            }
+        }
+    }
+}
+
 fn cmdToggleFullscreen(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
     const s = seat orelse return;
@@ -391,7 +437,7 @@ fn cmdMove(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void
     }
 }
 
-fn cmdResize(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdResize(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 3) return Error.NotEnoughArguments;
     if (args.len > 3) return Error.TooManyArguments;
 
@@ -399,12 +445,27 @@ fn cmdResize(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!vo
     const s = seat orelse return;
     const w = s.focused orelse return;
 
-    if (mem.eql(u8, args[1], "horizontal")) {
-        w.resizeFloating(delta, 0);
-    } else if (mem.eql(u8, args[1], "vertical")) {
-        w.resizeFloating(0, delta);
-    } else {
+    const horiz = if (mem.eql(u8, args[1], "horizontal"))
+        true
+    else if (mem.eql(u8, args[1], "vertical"))
+        false
+    else
         return Error.InvalidValue;
+
+    if (w.floating) {
+        if (horiz) w.resizeFloating(delta, 0) else w.resizeFloating(0, delta);
+    } else if (w.output) |out| {
+        const area = out.usableArea();
+        const span: f64 = @floatFromInt(@max(1, if (horiz) area.width else area.height));
+        const step = @as(f64, @floatFromInt(delta)) / span;
+        if (horiz) {
+            out.layout_cfg.main_ratio = math.clamp(out.layout_cfg.main_ratio + step, 0.1, 0.9);
+            wm.default_layout_cfg.main_ratio = out.layout_cfg.main_ratio;
+        } else {
+            out.layout_cfg.stack_ratio = math.clamp(out.layout_cfg.stack_ratio + step, 0.1, 0.9);
+            wm.default_layout_cfg.stack_ratio = out.layout_cfg.stack_ratio;
+        }
+        wm.layout_generation += 1;
     }
 }
 
@@ -617,6 +678,7 @@ fn cmdMainLocation(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) E
 
     wm.default_layout_cfg.main_location = loc;
     if (targetOutput(wm, seat)) |out| out.layout_cfg.main_location = loc;
+    wm.layout_generation += 1;
 }
 
 fn cmdMainCount(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
@@ -640,6 +702,7 @@ fn cmdMainCount(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
     } else {
         apply(&wm.default_layout_cfg.main_count, delta, is_rel);
     }
+    wm.layout_generation += 1;
 }
 
 fn cmdMainRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
@@ -659,6 +722,27 @@ fn cmdMainRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
         const next = if (is_rel) wm.default_layout_cfg.main_ratio + val else val;
         wm.default_layout_cfg.main_ratio = math.clamp(next, 0.1, 0.9);
     }
+    wm.layout_generation += 1;
+}
+
+fn cmdStackRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len < 2) return Error.NotEnoughArguments;
+    if (args.len > 2) return Error.TooManyArguments;
+    const raw = args[1];
+    if (raw.len == 0) return Error.InvalidValue;
+    const val = fmt.parseFloat(f64, raw) catch return Error.InvalidValue;
+    if (!math.isFinite(val)) return Error.InvalidValue;
+    const is_rel = (raw[0] == '+' or raw[0] == '-');
+
+    if (targetOutput(wm, seat)) |out| {
+        const next = if (is_rel) out.layout_cfg.stack_ratio + val else val;
+        out.layout_cfg.stack_ratio = math.clamp(next, 0.1, 0.9);
+        wm.default_layout_cfg.stack_ratio = out.layout_cfg.stack_ratio;
+    } else {
+        const next = if (is_rel) wm.default_layout_cfg.stack_ratio + val else val;
+        wm.default_layout_cfg.stack_ratio = math.clamp(next, 0.1, 0.9);
+    }
+    wm.layout_generation += 1;
 }
 
 fn cmdViewPadding(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
@@ -669,6 +753,7 @@ fn cmdViewPadding(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error
     wm.default_layout_cfg.view_padding = v;
     var it = wm.outputs.iterator(.forward);
     while (it.next()) |o| o.layout_cfg.view_padding = v;
+    wm.layout_generation += 1;
 }
 
 fn cmdOuterPadding(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
@@ -679,6 +764,69 @@ fn cmdOuterPadding(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
     wm.default_layout_cfg.outer_padding = v;
     var it = wm.outputs.iterator(.forward);
     while (it.next()) |o| o.layout_cfg.outer_padding = v;
+    wm.layout_generation += 1;
+}
+
+fn cmdLayout(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len < 2) return Error.NotEnoughArguments;
+    if (args.len > 2) return Error.TooManyArguments;
+    if (wm.default_layout_script) |old| wm.gpa.free(old);
+    if (mem.eql(u8, args[1], "builtin") or mem.eql(u8, args[1], "master-stack") or args[1].len == 0) {
+        wm.default_layout_script = null;
+    } else {
+        wm.default_layout_script = try wm.gpa.dupe(u8, args[1]);
+    }
+    wm.layout_generation += 1;
+}
+
+fn cmdOutputLayout(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len < 2) return Error.NotEnoughArguments;
+    if (args.len > 2) return Error.TooManyArguments;
+    const out = targetOutput(wm, seat) orelse return;
+    if (out.layout_script) |old| wm.gpa.free(old);
+    if (mem.eql(u8, args[1], "builtin") or mem.eql(u8, args[1], "default") or args[1].len == 0) {
+        out.layout_script = null;
+    } else {
+        out.layout_script = try wm.gpa.dupe(u8, args[1]);
+    }
+    out.cache_valid = false;
+    wm.layout_generation += 1;
+}
+
+fn cmdLayoutSet(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len < 3) return Error.NotEnoughArguments;
+    if (args.len > 3) return Error.TooManyArguments;
+    const key = args[1];
+    const raw = args[2];
+    if (key.len == 0 or raw.len == 0) return Error.InvalidValue;
+
+    for (wm.layout_params.items) |*p| {
+        if (mem.eql(u8, p.key, key)) {
+            const new_val = if (raw[0] == '+' or raw[0] == '-') blk: {
+                const cur = fmt.parseInt(i64, p.value, 10) catch return Error.InvalidValue;
+                const delta = fmt.parseInt(i64, raw, 10) catch return Error.InvalidValue;
+                break :blk try fmt.allocPrint(wm.gpa, "{d}", .{cur + delta});
+            } else try wm.gpa.dupe(u8, raw);
+            wm.gpa.free(p.value);
+            p.value = new_val;
+            wm.layout_generation += 1;
+            return;
+        }
+    }
+
+    const k_dup = try wm.gpa.dupe(u8, key);
+    errdefer wm.gpa.free(k_dup);
+    const v_dup = try wm.gpa.dupe(u8, raw);
+    try wm.layout_params.append(wm.gpa, .{ .key = k_dup, .value = v_dup });
+    wm.layout_generation += 1;
+}
+
+fn cmdLayoutTimeout(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len < 2) return Error.NotEnoughArguments;
+    if (args.len > 2) return Error.TooManyArguments;
+    const ms = fmt.parseInt(i32, args[1], 10) catch return Error.InvalidValue;
+    if (ms < 5 or ms > 5000) return Error.InvalidValue;
+    wm.layout_timeout_ms = ms;
 }
 
 // ============================================================================

@@ -34,8 +34,19 @@ non_exclusive_area: ?Layout.Rect = null,
 
 tags: u32 = 1 << 0,
 previous_tags: u32 = 1 << 0,
+/// Per-tag bitmask of collapsed WorkspaceFloating windows on this output.
+floating_hidden_tags: u32 = 0,
 attach_mode: ?AttachMode = null,
 layout_cfg: Layout.Config = .{},
+layout_script: ?[]u8 = null,
+
+/// Cached external layout result to avoid re-forking when layout inputs are unchanged.
+cache_valid: bool = false,
+cache_count: usize = 0,
+cache_usable: Layout.Rect = .{},
+cache_tags: u32 = 0,
+cache_generation: u64 = 0,
+cache_rects: std.ArrayList(Layout.Rect) = .empty,
 
 /// Window management / layout order (river-classic wm_stack).
 wm_stack: wl.list.Head(Window, .wm_stack_link) = undefined,
@@ -74,11 +85,34 @@ pub fn create(wm: *Wm, river_output: *river.OutputV1) !*Output {
 
 pub fn destroy(output: *Output) void {
     if (output.name) |n| output.wm.gpa.free(n);
+    if (output.layout_script) |s| output.wm.gpa.free(s);
+    output.cache_rects.deinit(output.wm.gpa);
     if (output.wl_output) |wo| wo.release();
     if (output.layer_shell) |lo| lo.destroy();
     output.obj.destroy();
     output.link.remove();
     output.wm.gpa.destroy(output);
+}
+
+pub fn hiddenFloatingCount(output: *Output) usize {
+    var count: usize = 0;
+    var it = output.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (w.closed or !w.isCollapsible()) continue;
+        if ((w.tags & output.tags) != 0 and (w.tags & output.floating_hidden_tags) != 0) {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+pub fn pruneFloatingHiddenTags(output: *Output) void {
+    var collapsible_mask: u32 = 0;
+    var it = output.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (!w.closed and w.isCollapsible()) collapsible_mask |= w.tags;
+    }
+    output.floating_hidden_tags &= collapsible_mask;
 }
 
 pub fn effectiveAttachMode(output: *const Output) AttachMode {
@@ -159,6 +193,7 @@ pub fn fullscreenWindow(output: *Output) ?*Window {
 }
 
 pub fn arrange(output: *Output) void {
+    output.pruneFloatingHiddenTags();
     if (output.fullscreenWindow() != null) return;
 
     var tiled: std.ArrayList(*Window) = .empty;
@@ -175,7 +210,49 @@ pub fn arrange(output: *Output) void {
     const rects = output.wm.gpa.alloc(Layout.Rect, tiled.items.len) catch return;
     defer output.wm.gpa.free(rects);
 
-    Layout.arrangeMasterStack(output.usableArea(), tiled.items.len, output.layout_cfg, rects);
+    const usable = output.usableArea();
+    const script = output.layout_script orelse output.wm.default_layout_script;
+    if (script) |script_path| {
+        const gen = output.wm.layout_generation;
+        const hit = output.cache_valid and
+            output.cache_count == tiled.items.len and
+            output.cache_usable.eql(usable) and
+            output.cache_tags == output.tags and
+            output.cache_generation == gen and
+            output.cache_rects.items.len == tiled.items.len;
+
+        if (hit) {
+            @memcpy(rects, output.cache_rects.items);
+        } else {
+            if (Layout.runExternalLayout(
+                output.wm.gpa,
+                output.wm.environ,
+                script_path,
+                usable,
+                tiled.items.len,
+                output.tags,
+                output.name,
+                output.layout_cfg,
+                output.wm.layout_params.items,
+                output.wm.layout_timeout_ms,
+                rects,
+            )) {
+                output.cache_rects.clearRetainingCapacity();
+                output.cache_rects.appendSlice(output.wm.gpa, rects) catch {};
+                output.cache_valid = (output.cache_rects.items.len == tiled.items.len);
+                output.cache_count = tiled.items.len;
+                output.cache_usable = usable;
+                output.cache_tags = output.tags;
+                output.cache_generation = gen;
+            } else |err| {
+                std.log.warn("external layout '{s}' failed ({}); falling back to master-stack", .{ script_path, err });
+                output.cache_valid = false;
+                Layout.arrangeMasterStack(usable, tiled.items.len, output.layout_cfg, rects);
+            }
+        }
+    } else {
+        Layout.arrangeMasterStack(usable, tiled.items.len, output.layout_cfg, rects);
+    }
 
     for (tiled.items, rects) |w, rect| {
         w.target = rect;

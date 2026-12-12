@@ -12,6 +12,17 @@ const Wm = @import("Wm.zig");
 
 const Window = @This();
 
+pub const TAG_ALL: u32 = 0xffffffff;
+pub const TAG_SCRATCHPAD: u32 = 1 << 31;
+
+pub const Layer = enum {
+    tiled,
+    workspace_floating,
+    scratchpad,
+    pinned,
+    fullscreen,
+};
+
 pub const PointerRequest = union(enum) {
     none,
     move: *Seat,
@@ -107,9 +118,23 @@ pub fn destroy(window: *Window) void {
     window.wm.gpa.destroy(window);
 }
 
+pub fn layer(window: *const Window) Layer {
+    if (window.fullscreen) return .fullscreen;
+    if (window.tags == TAG_ALL) return .pinned;
+    if ((window.tags & TAG_SCRATCHPAD) != 0) return .scratchpad;
+    if (window.floating) return .workspace_floating;
+    return .tiled;
+}
+
+pub fn isCollapsible(window: *const Window) bool {
+    return window.layer() == .workspace_floating;
+}
+
 pub fn isVisible(window: *const Window) bool {
     const out = window.output orelse return false;
-    return (window.tags & out.tags) != 0;
+    if ((window.tags & out.tags) == 0) return false;
+    if (window.isCollapsible() and (window.tags & out.floating_hidden_tags) != 0) return false;
+    return true;
 }
 
 pub fn currentBox(window: *const Window) Layout.Rect {
@@ -128,6 +153,9 @@ pub fn setFloating(window: *Window, flag: bool) void {
     window.floating = flag;
     window.tiled_dirty = true;
     if (flag) {
+        if (window.output) |out| {
+            if (window.isCollapsible()) out.floating_hidden_tags &= ~window.tags;
+        }
         if (window.float_geo == null) {
             if (window.output) |out| {
                 const area = out.usableArea();

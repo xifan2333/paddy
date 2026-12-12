@@ -32,6 +32,18 @@ pub const PointerOp = union(enum) {
         start_h: i32,
         edges: river.WindowV1.Edges,
     },
+    tiled_move: struct {
+        window: *Window,
+        start_px: i32,
+        start_py: i32,
+    },
+    tiled_resize: struct {
+        window: *Window,
+        output: *Output,
+        start_main_ratio: f64,
+        start_stack_ratio: f64,
+        adjust_stack: bool,
+    },
 };
 
 const ActiveKeyBinding = struct {
@@ -91,6 +103,8 @@ focused_output: ?*Output = null,
 hovered: ?*Window = null,
 hover_changed: bool = false,
 pointer_moved: bool = false,
+pointer_x: i32 = 0,
+pointer_y: i32 = 0,
 interacted: ?*Window = null,
 layer_focus: LayerFocus = .none,
 
@@ -285,6 +299,49 @@ pub fn startPointerResize(seat: *Seat, window: *Window, edges: river.WindowV1.Ed
     seat.op_dy = 0;
 }
 
+pub fn startTiledMove(seat: *Seat, window: *Window) void {
+    if (seat.op != .none) return;
+    seat.focusWindow(window, true);
+    seat.obj.opStartPointer();
+    seat.op = .{ .tiled_move = .{
+        .window = window,
+        .start_px = seat.pointer_x,
+        .start_py = seat.pointer_y,
+    } };
+    seat.op_dx = 0;
+    seat.op_dy = 0;
+}
+
+pub fn startTiledResize(seat: *Seat, window: *Window) void {
+    if (seat.op != .none) return;
+    const out = window.output orelse return;
+    seat.focusWindow(window, true);
+
+    // Check if window is in the secondary stack and there are >= 2 secondary windows.
+    var idx: usize = 0;
+    var win_slot: ?usize = null;
+    var it = out.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (!w.isVisible() or w.floating or w.fullscreen) continue;
+        if (w == window) win_slot = idx;
+        idx += 1;
+    }
+    const mc: usize = @min(@max(1, out.layout_cfg.main_count), idx);
+    const sec_count = idx -| mc;
+    const in_secondary = if (win_slot) |s| s >= mc else false;
+
+    seat.obj.opStartPointer();
+    seat.op = .{ .tiled_resize = .{
+        .window = window,
+        .output = out,
+        .start_main_ratio = out.layout_cfg.main_ratio,
+        .start_stack_ratio = out.layout_cfg.stack_ratio,
+        .adjust_stack = in_secondary and sec_count >= 2,
+    } };
+    seat.op_dx = 0;
+    seat.op_dy = 0;
+}
+
 pub fn cancelOpForWindow(seat: *Seat, window: *Window) void {
     switch (seat.op) {
         .none => {},
@@ -296,6 +353,24 @@ pub fn cancelOpForWindow(seat: *Seat, window: *Window) void {
             seat.obj.opEnd();
             seat.op = .none;
         },
+        .tiled_move => |m| if (m.window == window) {
+            seat.obj.opEnd();
+            seat.op = .none;
+        },
+        .tiled_resize => |r| if (r.window == window) {
+            seat.obj.opEnd();
+            seat.op = .none;
+        },
+    }
+}
+
+pub fn cancelOpForOutput(seat: *Seat, output: *Output) void {
+    switch (seat.op) {
+        .tiled_resize => |r| if (r.output == output) {
+            seat.obj.opEnd();
+            seat.op = .none;
+        },
+        else => {},
     }
 }
 
@@ -360,9 +435,21 @@ pub fn manage(seat: *Seat) void {
             if (idx < seat.wm.pointer_bindings.items.len) {
                 const cmd = seat.wm.pointer_bindings.items[idx].cmd;
                 if (cmd.len > 0 and mem.eql(u8, cmd[0], "move-view")) {
-                    if (seat.hovered) |w| seat.startPointerMove(w);
+                    if (seat.hovered) |w| {
+                        if (w.floating) {
+                            seat.startPointerMove(w);
+                        } else if (!w.fullscreen) {
+                            seat.startTiledMove(w);
+                        }
+                    }
                 } else if (cmd.len > 0 and mem.eql(u8, cmd[0], "resize-view")) {
-                    if (seat.hovered) |w| seat.startPointerResize(w, .{ .right = true, .bottom = true });
+                    if (seat.hovered) |w| {
+                        if (w.floating) {
+                            seat.startPointerResize(w, .{ .right = true, .bottom = true });
+                        } else if (!w.fullscreen) {
+                            seat.startTiledResize(w);
+                        }
+                    }
                 } else {
                     var out_msg: ?[]u8 = null;
                     command.run(seat.wm, seat, cmd, &out_msg) catch |err| {
@@ -413,6 +500,52 @@ pub fn manage(seat: *Seat) void {
                 r.window.proposeDimensions(w, h);
             }
         },
+        .tiled_move => |m| {
+            if (seat.op_release) {
+                seat.obj.opEnd();
+                seat.op = .none;
+            } else if (m.window.output) |out| {
+                const px = m.start_px + seat.op_dx;
+                const py = m.start_py + seat.op_dy;
+                var it = out.wm_stack.iterator(.forward);
+                while (it.next()) |cand| {
+                    if (cand == m.window or !cand.isVisible() or cand.floating or cand.fullscreen) continue;
+                    if (cand.target.contains(px, py)) {
+                        m.window.wm_stack_link.swapWith(&cand.wm_stack_link);
+                        break;
+                    }
+                }
+            }
+        },
+        .tiled_resize => |r| {
+            if (seat.op_release) {
+                seat.obj.opEnd();
+                seat.op = .none;
+            } else {
+                const area = r.output.usableArea();
+                const horiz = (r.output.layout_cfg.main_location == .left or r.output.layout_cfg.main_location == .right);
+                const main_span: f64 = @floatFromInt(@max(1, if (horiz) area.width else area.height));
+                const stack_span: f64 = @floatFromInt(@max(1, if (horiz) area.height else area.width));
+                const main_delta: f64 = switch (r.output.layout_cfg.main_location) {
+                    .left => @floatFromInt(seat.op_dx),
+                    .right => @floatFromInt(-seat.op_dx),
+                    .top => @floatFromInt(seat.op_dy),
+                    .bottom => @floatFromInt(-seat.op_dy),
+                };
+                const stack_delta: f64 = @floatFromInt(if (horiz) seat.op_dy else seat.op_dx);
+
+                const new_main = std.math.clamp(r.start_main_ratio + main_delta / main_span, 0.1, 0.9);
+                r.output.layout_cfg.main_ratio = new_main;
+                seat.wm.default_layout_cfg.main_ratio = new_main;
+
+                if (r.adjust_stack) {
+                    const new_stack = std.math.clamp(r.start_stack_ratio + stack_delta / stack_span, 0.1, 0.9);
+                    r.output.layout_cfg.stack_ratio = new_stack;
+                    seat.wm.default_layout_cfg.stack_ratio = new_stack;
+                }
+                seat.wm.layout_generation += 1;
+            }
+        },
     }
     seat.op_release = false;
 
@@ -421,7 +554,7 @@ pub fn manage(seat: *Seat) void {
 
 pub fn render(seat: *Seat) void {
     switch (seat.op) {
-        .none => {},
+        .none, .tiled_move, .tiled_resize => {},
         .move => |m| {
             const nx = m.start_x + seat.op_dx;
             const ny = m.start_y + seat.op_dy;
@@ -451,7 +584,9 @@ fn listener(_: *river.SeatV1, event: river.SeatV1.Event, seat: *Seat) void {
         .pointer_leave => {
             seat.hovered = null;
         },
-        .pointer_position => {
+        .pointer_position => |ev| {
+            seat.pointer_x = ev.x;
+            seat.pointer_y = ev.y;
             seat.pointer_moved = true;
         },
         .window_interaction => |ev| {

@@ -73,6 +73,10 @@ fallback_tags: u32 = 1 << 0,
 spawn_tagmask: u32 = 0xffffffff,
 default_attach_mode: Output.AttachMode = .top,
 default_layout_cfg: Layout.Config = .{},
+default_layout_script: ?[]u8 = null,
+layout_params: std.ArrayList(Layout.Param) = .empty,
+layout_timeout_ms: i32 = 50,
+layout_generation: u64 = 1,
 
 border_width: i32 = 2,
 border_focused: [4]u32 = .{ 0x7a7a7a7a, 0xa2a2a2a2, 0xf7f7f7f7, 0xffffffff },
@@ -139,6 +143,9 @@ pub fn deinit(wm: *Wm) void {
     wm.gpa.free(wm.active_mode);
     if (wm.pre_lock_mode) |m| wm.gpa.free(m);
     if (wm.xcursor_theme) |t| wm.gpa.free(t);
+    if (wm.default_layout_script) |s| wm.gpa.free(s);
+    for (wm.layout_params.items) |*p| p.deinit(wm.gpa);
+    wm.layout_params.deinit(wm.gpa);
     wm.key_bindings.deinit(wm.gpa);
     wm.pointer_bindings.deinit(wm.gpa);
     wm.rules.deinit(wm.gpa);
@@ -151,7 +158,14 @@ pub fn clearConfigurableState(wm: *Wm) void {
     wm.pointer_bindings.clearRetainingCapacity();
     for (wm.rules.items) |*r| r.deinit(wm.gpa);
     wm.rules.clearRetainingCapacity();
+    for (wm.layout_params.items) |*p| p.deinit(wm.gpa);
+    wm.layout_params.clearRetainingCapacity();
+    if (wm.default_layout_script) |s| {
+        wm.gpa.free(s);
+        wm.default_layout_script = null;
+    }
     wm.bindings_generation += 1;
+    wm.layout_generation += 1;
 }
 
 pub fn declareMode(wm: *Wm, name: []const u8) !void {
@@ -281,6 +295,7 @@ fn manageStart(wm: *Wm) void {
             var sit = wm.seats.iterator(.forward);
             while (sit.next()) |s| {
                 if (s.focused_output == o) s.focused_output = null;
+                s.cancelOpForOutput(o);
             }
             // Deterministic spatial successor: smallest (x, y).
             var successor: ?*Output = null;
@@ -295,9 +310,11 @@ fn manageStart(wm: *Wm) void {
                     successor = cand;
                 }
             }
+            var migrated_tags: u32 = 0;
             var wit = wm.windows.iterator(.forward);
             while (wit.next()) |w| {
                 if (w.output == o) {
+                    migrated_tags |= w.tags;
                     if (successor) |succ| {
                         succ.attachWindow(w, .bottom, null);
                     } else {
@@ -313,6 +330,7 @@ fn manageStart(wm: *Wm) void {
                     succ.previous_tags = succ.tags;
                     succ.tags = merged;
                 }
+                succ.floating_hidden_tags &= ~migrated_tags;
             } else {
                 wm.fallback_tags = o.tags;
             }
