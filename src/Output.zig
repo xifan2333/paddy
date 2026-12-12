@@ -1,0 +1,144 @@
+const std = @import("std");
+const wayland = @import("wayland");
+const wl = wayland.client.wl;
+const river = wayland.client.river;
+
+const Layout = @import("Layout.zig");
+const Window = @import("Window.zig");
+const Wm = @import("Wm.zig");
+
+const Output = @This();
+
+wm: *Wm,
+obj: *river.OutputV1,
+layer_shell: ?*river.LayerShellOutputV1 = null,
+
+link: wl.list.Link = undefined,
+
+x: i32 = 0,
+y: i32 = 0,
+width: i32 = 0,
+height: i32 = 0,
+non_exclusive_area: ?Layout.Rect = null,
+
+tags: u32 = 1 << 0,
+previous_tags: u32 = 1 << 0,
+layout_cfg: Layout.Config = .{},
+
+/// Window management / layout order (river-classic wm_stack).
+wm_stack: wl.list.Head(Window, .wm_stack_link) = undefined,
+/// Focus / MRU order (river-classic focus_stack).
+focus_stack: wl.list.Head(Window, .focus_stack_link) = undefined,
+
+removed: bool = false,
+
+pub fn create(wm: *Wm, river_output: *river.OutputV1) !*Output {
+    const output = try wm.gpa.create(Output);
+    errdefer wm.gpa.destroy(output);
+
+    const ls_out = if (wm.layer_shell) |ls|
+        ls.getOutput(river_output) catch null
+    else
+        null;
+
+    output.* = .{
+        .wm = wm,
+        .obj = river_output,
+        .layer_shell = ls_out,
+    };
+    output.link.init();
+    output.wm_stack.init();
+    output.focus_stack.init();
+
+    river_output.setListener(*Output, listener, output);
+    if (ls_out) |lo| {
+        lo.setListener(*Output, layerShellListener, output);
+    }
+
+    wm.outputs.append(output);
+    return output;
+}
+
+pub fn destroy(output: *Output) void {
+    if (output.layer_shell) |lo| lo.destroy();
+    output.obj.destroy();
+    output.link.remove();
+    output.wm.gpa.destroy(output);
+}
+
+pub fn attachWindow(output: *Output, window: *Window) void {
+    if (window.output != null) {
+        window.wm_stack_link.remove();
+        window.focus_stack_link.remove();
+    }
+    window.output = output;
+    output.wm_stack.prepend(window);
+    output.focus_stack.prepend(window);
+}
+
+pub fn usableArea(output: *const Output) Layout.Rect {
+    return output.non_exclusive_area orelse .{
+        .x = output.x,
+        .y = output.y,
+        .width = output.width,
+        .height = output.height,
+    };
+}
+
+pub fn arrange(output: *Output) void {
+    var tiled: std.ArrayList(*Window) = .empty;
+    defer tiled.deinit(output.wm.gpa);
+
+    var it = output.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (!w.isVisible() or w.floating or w.fullscreen) continue;
+        tiled.append(output.wm.gpa, w) catch return;
+    }
+
+    if (tiled.items.len == 0) return;
+
+    const rects = output.wm.gpa.alloc(Layout.Rect, tiled.items.len) catch return;
+    defer output.wm.gpa.free(rects);
+
+    Layout.arrangeMasterStack(output.usableArea(), tiled.items.len, output.layout_cfg, rects);
+
+    for (tiled.items, rects) |w, rect| {
+        w.target = rect;
+    }
+}
+
+pub fn topVisibleWindow(output: *Output) ?*Window {
+    var it = output.focus_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (w.isVisible()) return w;
+    }
+    return null;
+}
+
+fn listener(_: *river.OutputV1, event: river.OutputV1.Event, output: *Output) void {
+    switch (event) {
+        .removed => output.removed = true,
+        .position => |ev| {
+            output.x = ev.x;
+            output.y = ev.y;
+        },
+        .dimensions => |ev| {
+            output.width = ev.width;
+            output.height = ev.height;
+        },
+        else => {},
+    }
+}
+
+fn layerShellListener(_: *river.LayerShellOutputV1, event: river.LayerShellOutputV1.Event, output: *Output) void {
+    switch (event) {
+        .non_exclusive_area => |ev| {
+            output.non_exclusive_area = .{
+                .x = ev.x,
+                .y = ev.y,
+                .width = ev.width,
+                .height = ev.height,
+            };
+        },
+    }
+}
