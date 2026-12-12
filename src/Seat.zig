@@ -1,9 +1,10 @@
 const std = @import("std");
+const mem = std.mem;
 const wayland = @import("wayland");
-const xkb = @import("xkbcommon");
 const wl = wayland.client.wl;
 const river = wayland.client.river;
 
+const command = @import("command.zig");
 const Output = @import("Output.zig");
 const Window = @import("Window.zig");
 const Wm = @import("Wm.zig");
@@ -16,50 +17,61 @@ pub const LayerFocus = enum {
     exclusive,
 };
 
-pub const Action = union(enum) {
+pub const PointerOp = union(enum) {
     none,
-    spawn_term,
-    close,
-    focus_next,
-    focus_prev,
-    zoom,
-    set_focused_tags: u32,
-    set_view_tags: u32,
-    exit,
+    move: struct {
+        window: *Window,
+        start_x: i32,
+        start_y: i32,
+    },
+    resize: struct {
+        window: *Window,
+        start_x: i32,
+        start_y: i32,
+        start_w: i32,
+        start_h: i32,
+        edges: river.WindowV1.Edges,
+    },
 };
 
-const XkbBinding = struct {
+const ActiveKeyBinding = struct {
     obj: *river.XkbBindingV1,
     seat: *Seat,
-    action: Action,
+    def_index: usize,
+    release: bool,
+    enabled: bool = false,
     link: wl.list.Link = undefined,
 
-    fn create(seat: *Seat, mods: river.SeatV1.Modifiers, keysym: xkb.Keysym, action: Action) void {
-        const b = seat.wm.gpa.create(XkbBinding) catch return;
-        const obj = seat.wm.xkb_bindings.getXkbBinding(seat.obj, @backingInt(keysym), mods) catch {
-            seat.wm.gpa.destroy(b);
-            return;
-        };
-        b.* = .{
-            .obj = obj,
-            .seat = seat,
-            .action = action,
-        };
-        b.link.init();
-        seat.xkb_bindings.append(b);
-        obj.setListener(*XkbBinding, xkbListener, b);
-        obj.enable();
-    }
-
-    fn destroy(b: *XkbBinding) void {
+    fn destroy(b: *ActiveKeyBinding) void {
         b.obj.destroy();
         b.link.remove();
         b.seat.wm.gpa.destroy(b);
     }
 
-    fn xkbListener(_: *river.XkbBindingV1, event: river.XkbBindingV1.Event, b: *XkbBinding) void {
+    fn xkbListener(_: *river.XkbBindingV1, event: river.XkbBindingV1.Event, b: *ActiveKeyBinding) void {
+        const trigger = if (b.release) event == .released else event == .pressed;
+        if (trigger) {
+            b.seat.pending_key_defs.append(b.seat.wm.gpa, b.def_index) catch {};
+        }
+    }
+};
+
+const ActivePointerBinding = struct {
+    obj: *river.PointerBindingV1,
+    seat: *Seat,
+    def_index: usize,
+    enabled: bool = false,
+    link: wl.list.Link = undefined,
+
+    fn destroy(b: *ActivePointerBinding) void {
+        b.obj.destroy();
+        b.link.remove();
+        b.seat.wm.gpa.destroy(b);
+    }
+
+    fn ptrListener(_: *river.PointerBindingV1, event: river.PointerBindingV1.Event, b: *ActivePointerBinding) void {
         if (event == .pressed) {
-            b.seat.pending_action = b.action;
+            b.seat.pending_ptr_defs.append(b.seat.wm.gpa, b.def_index) catch {};
         }
     }
 };
@@ -69,15 +81,27 @@ obj: *river.SeatV1,
 layer_shell: ?*river.LayerShellSeatV1 = null,
 
 link: wl.list.Link = undefined,
-xkb_bindings: wl.list.Head(XkbBinding, .link) = undefined,
+key_bindings: wl.list.Head(ActiveKeyBinding, .link) = undefined,
+ptr_bindings: wl.list.Head(ActivePointerBinding, .link) = undefined,
+bindings_generation: u64 = 0,
+xcursor_applied: u64 = 0,
 
 focused: ?*Window = null,
 focused_output: ?*Output = null,
+hovered: ?*Window = null,
+hover_changed: bool = false,
+pointer_moved: bool = false,
 interacted: ?*Window = null,
 layer_focus: LayerFocus = .none,
-pending_action: Action = .none,
 
-new: bool = true,
+pending_key_defs: std.ArrayList(usize) = .empty,
+pending_ptr_defs: std.ArrayList(usize) = .empty,
+
+op: PointerOp = .none,
+op_dx: i32 = 0,
+op_dy: i32 = 0,
+op_release: bool = false,
+
 removed: bool = false,
 
 pub fn create(wm: *Wm, river_seat: *river.SeatV1) !*Seat {
@@ -95,7 +119,8 @@ pub fn create(wm: *Wm, river_seat: *river.SeatV1) !*Seat {
         .layer_shell = ls_seat,
     };
     seat.link.init();
-    seat.xkb_bindings.init();
+    seat.key_bindings.init();
+    seat.ptr_bindings.init();
 
     river_seat.setListener(*Seat, listener, seat);
     if (ls_seat) |ls| {
@@ -107,29 +132,87 @@ pub fn create(wm: *Wm, river_seat: *river.SeatV1) !*Seat {
 }
 
 pub fn destroy(seat: *Seat) void {
-    while (seat.xkb_bindings.first()) |b| b.destroy();
+    seat.clearBindings();
+    seat.pending_key_defs.deinit(seat.wm.gpa);
+    seat.pending_ptr_defs.deinit(seat.wm.gpa);
     if (seat.layer_shell) |ls| ls.destroy();
     seat.obj.destroy();
     seat.link.remove();
     seat.wm.gpa.destroy(seat);
 }
 
-pub fn focusOutput(seat: *Seat, output: ?*Output) void {
+fn clearBindings(seat: *Seat) void {
+    while (seat.key_bindings.first()) |b| b.destroy();
+    while (seat.ptr_bindings.first()) |b| b.destroy();
+}
+
+pub fn syncBindings(seat: *Seat) void {
+    if (seat.bindings_generation == seat.wm.bindings_generation) return;
+    seat.bindings_generation = seat.wm.bindings_generation;
+
+    seat.clearBindings();
+
+    for (seat.wm.key_bindings.items, 0..) |*def, idx| {
+        const b = seat.wm.gpa.create(ActiveKeyBinding) catch continue;
+        const obj = seat.wm.xkb_bindings.getXkbBinding(seat.obj, def.keysym, def.modifiers) catch {
+            seat.wm.gpa.destroy(b);
+            continue;
+        };
+        if (def.layout_override) |lo| obj.setLayoutOverride(lo);
+        const active = mem.eql(u8, def.mode, seat.wm.active_mode);
+        b.* = .{
+            .obj = obj,
+            .seat = seat,
+            .def_index = idx,
+            .release = def.release,
+            .enabled = active,
+        };
+        b.link.init();
+        seat.key_bindings.append(b);
+        obj.setListener(*ActiveKeyBinding, ActiveKeyBinding.xkbListener, b);
+        if (active) obj.enable();
+    }
+
+    for (seat.wm.pointer_bindings.items, 0..) |*def, idx| {
+        const b = seat.wm.gpa.create(ActivePointerBinding) catch continue;
+        const obj = seat.obj.getPointerBinding(def.button, def.modifiers) catch {
+            seat.wm.gpa.destroy(b);
+            continue;
+        };
+        const active = mem.eql(u8, def.mode, seat.wm.active_mode);
+        b.* = .{
+            .obj = obj,
+            .seat = seat,
+            .def_index = idx,
+            .enabled = active,
+        };
+        b.link.init();
+        seat.ptr_bindings.append(b);
+        obj.setListener(*ActivePointerBinding, ActivePointerBinding.ptrListener, b);
+        if (active) obj.enable();
+    }
+}
+
+pub fn focusOutput(seat: *Seat, output: ?*Output, from_pointer: bool) void {
     if (seat.focused_output == output) return;
     seat.focused_output = output;
     if (output) |out| {
         if (out.layer_shell) |lo| lo.setDefault();
+        if (!from_pointer and seat.wm.cursor_warp != .disabled and seat.wm.wm_version >= 3) {
+            const area = out.usableArea();
+            seat.obj.pointerWarp(area.x + @divTrunc(area.width, 2), area.y + @divTrunc(area.height, 2));
+        }
     }
 }
 
-pub fn focusWindow(seat: *Seat, target: ?*Window) void {
+pub fn focusWindow(seat: *Seat, target: ?*Window, from_pointer: bool) void {
     if (seat.layer_focus == .exclusive) {
         seat.focused = null;
         return;
     }
 
     if (target) |w| {
-        if (w.output) |out| seat.focusOutput(out);
+        if (w.output) |out| seat.focusOutput(out, from_pointer);
     }
 
     const out = seat.focused_output orelse {
@@ -141,6 +224,7 @@ pub fn focusWindow(seat: *Seat, target: ?*Window) void {
     };
 
     const chosen: ?*Window = blk: {
+        if (out.fullscreenWindow()) |fs| break :blk fs;
         if (target) |w| {
             if (w.isVisible() and w.output == out) break :blk w;
         }
@@ -151,11 +235,15 @@ pub fn focusWindow(seat: *Seat, target: ?*Window) void {
     };
 
     if (chosen) |w| {
-        if (seat.focused != w) {
+        const changed = (seat.focused != w);
+        if (changed) {
             seat.obj.focusWindow(w.obj);
             seat.focused = w;
+            if (!from_pointer and seat.wm.cursor_warp == .on_focus_change and seat.wm.wm_version >= 3) {
+                const box = w.currentBox();
+                seat.obj.pointerWarp(box.x + @divTrunc(box.width, 2), box.y + @divTrunc(box.height, 2));
+            }
         }
-        // Keep MRU order in output.focus_stack.
         w.focus_stack_link.remove();
         out.focus_stack.prepend(w);
         w.node.placeTop();
@@ -165,133 +253,215 @@ pub fn focusWindow(seat: *Seat, target: ?*Window) void {
     }
 }
 
-pub fn manage(seat: *Seat) void {
-    if (seat.new) {
-        seat.new = false;
-        seat.installDefaultBindings();
-    }
-
-    if (seat.focused_output == null) {
-        seat.focusOutput(seat.wm.outputs.first());
-    }
-
-    if (seat.interacted) |w| {
-        seat.interacted = null;
-        seat.focusWindow(w);
-    }
-
-    const action = seat.pending_action;
-    seat.pending_action = .none;
-    seat.handleAction(action);
+pub fn startPointerMove(seat: *Seat, window: *Window) void {
+    if (seat.op != .none) return;
+    seat.focusWindow(window, true);
+    window.setFloating(true);
+    seat.obj.opStartPointer();
+    seat.op = .{ .move = .{
+        .window = window,
+        .start_x = window.x,
+        .start_y = window.y,
+    } };
+    seat.op_dx = 0;
+    seat.op_dy = 0;
 }
 
-fn installDefaultBindings(seat: *Seat) void {
-    const super: river.SeatV1.Modifiers = .{ .mod4 = true };
-    const super_shift: river.SeatV1.Modifiers = .{ .mod4 = true, .shift = true };
-
-    XkbBinding.create(seat, super, .Return, .spawn_term);
-    XkbBinding.create(seat, super, .q, .close);
-    XkbBinding.create(seat, super, .j, .focus_next);
-    XkbBinding.create(seat, super, .k, .focus_prev);
-    XkbBinding.create(seat, super_shift, .Return, .zoom);
-    XkbBinding.create(seat, super_shift, .e, .exit);
-
-    const num_keys = [_]xkb.Keysym{ .@"1", .@"2", .@"3", .@"4", .@"5", .@"6", .@"7", .@"8", .@"9" };
-    for (num_keys, 0..) |ks, i| {
-        const mask = @as(u32, 1) << @intCast(i);
-        XkbBinding.create(seat, super, ks, .{ .set_focused_tags = mask });
-        XkbBinding.create(seat, super_shift, ks, .{ .set_view_tags = mask });
-    }
+pub fn startPointerResize(seat: *Seat, window: *Window, edges: river.WindowV1.Edges) void {
+    if (seat.op != .none) return;
+    seat.focusWindow(window, true);
+    window.setFloating(true);
+    window.obj.informResizeStart();
+    seat.obj.opStartPointer();
+    seat.op = .{ .resize = .{
+        .window = window,
+        .start_x = window.x,
+        .start_y = window.y,
+        .start_w = @max(1, window.width),
+        .start_h = @max(1, window.height),
+        .edges = edges,
+    } };
+    seat.op_dx = 0;
+    seat.op_dy = 0;
 }
 
-fn handleAction(seat: *Seat, action: Action) void {
-    switch (action) {
+pub fn cancelOpForWindow(seat: *Seat, window: *Window) void {
+    switch (seat.op) {
         .none => {},
-        .spawn_term => {
-            _ = std.process.spawn(seat.wm.io, .{ .argv = &.{"foot"} }) catch {};
+        .move => |m| if (m.window == window) {
+            seat.obj.opEnd();
+            seat.op = .none;
         },
-        .close => {
-            if (seat.focused) |w| w.obj.close();
+        .resize => |r| if (r.window == window) {
+            seat.obj.opEnd();
+            seat.op = .none;
         },
-        .focus_next => seat.cycleFocus(.forward),
-        .focus_prev => seat.cycleFocus(.reverse),
-        .zoom => seat.zoomFocused(),
-        .set_focused_tags => |mask| {
-            if (seat.focused_output) |out| {
-                if (mask != 0 and out.tags != mask) {
-                    out.previous_tags = out.tags;
-                    out.tags = mask;
-                }
-            }
-        },
-        .set_view_tags => |mask| {
-            if (seat.focused) |w| {
-                if (mask != 0) w.tags = mask;
-            }
-        },
-        .exit => seat.wm.obj.exitSession(),
     }
 }
 
-fn cycleFocus(seat: *Seat, dir: enum { forward, reverse }) void {
-    const out = seat.focused_output orelse return;
-    var visible: std.ArrayList(*Window) = .empty;
-    defer visible.deinit(seat.wm.gpa);
-
-    var it = out.wm_stack.iterator(.forward);
-    while (it.next()) |w| {
-        if (w.isVisible()) visible.append(seat.wm.gpa, w) catch return;
-    }
-    if (visible.items.len == 0) return;
-
-    const cur = seat.focused orelse {
-        seat.focusWindow(visible.items[0]);
-        return;
-    };
-    const idx = std.mem.indexOfScalar(*Window, visible.items, cur) orelse {
-        seat.focusWindow(visible.items[0]);
-        return;
-    };
-    const next_idx = switch (dir) {
-        .forward => (idx + 1) % visible.items.len,
-        .reverse => (idx + visible.items.len - 1) % visible.items.len,
-    };
-    seat.focusWindow(visible.items[next_idx]);
-}
-
-fn zoomFocused(seat: *Seat) void {
-    const out = seat.focused_output orelse return;
-    const focused = seat.focused orelse return;
-    if (focused.output != out) return;
-
-    var first_visible: ?*Window = null;
-    var second_visible: ?*Window = null;
-    var it = out.wm_stack.iterator(.forward);
-    while (it.next()) |w| {
-        if (!w.isVisible() or w.floating) continue;
-        if (first_visible == null) {
-            first_visible = w;
-        } else {
-            second_visible = w;
-            break;
+pub fn manage(seat: *Seat) void {
+    if (seat.xcursor_applied != seat.wm.xcursor_generation) {
+        seat.xcursor_applied = seat.wm.xcursor_generation;
+        if (seat.wm.xcursor_theme) |theme| {
+            if (seat.wm.wm_version >= 2) {
+                seat.obj.setXcursorTheme(theme.ptr, seat.wm.xcursor_size);
+            }
         }
     }
 
-    const target = if (first_visible == focused) (second_visible orelse return) else focused;
-    target.wm_stack_link.remove();
-    out.wm_stack.prepend(target);
-    seat.focusWindow(target);
+    if (seat.focused_output == null) {
+        seat.focusOutput(seat.wm.outputs.first(), true);
+    }
+
+    // Focus-follows-cursor
+    if (seat.hovered) |hov| {
+        const should_focus = switch (seat.wm.focus_follows_cursor) {
+            .disabled => false,
+            .normal => seat.hover_changed,
+            .always => seat.hover_changed or seat.pointer_moved,
+        };
+        if (should_focus and seat.op == .none) {
+            seat.focusWindow(hov, true);
+        }
+    }
+    seat.hover_changed = false;
+    seat.pointer_moved = false;
+
+    if (seat.interacted) |w| {
+        seat.interacted = null;
+        seat.focusWindow(w, true);
+    }
+
+    // Execute triggered key bindings
+    if (seat.pending_key_defs.items.len > 0) {
+        const indices = seat.wm.gpa.dupe(usize, seat.pending_key_defs.items) catch &.{};
+        defer if (indices.len > 0) seat.wm.gpa.free(indices);
+        seat.pending_key_defs.clearRetainingCapacity();
+
+        for (indices) |idx| {
+            if (idx < seat.wm.key_bindings.items.len) {
+                const cmd = seat.wm.key_bindings.items[idx].cmd;
+                var out_msg: ?[]u8 = null;
+                command.run(seat.wm, seat, cmd, &out_msg) catch |err| {
+                    std.log.warn("keybinding command failed: {s}", .{command.errToMsg(err)});
+                };
+                if (out_msg) |m| seat.wm.gpa.free(m);
+            }
+        }
+    }
+
+    // Execute triggered pointer bindings
+    if (seat.pending_ptr_defs.items.len > 0) {
+        const indices = seat.wm.gpa.dupe(usize, seat.pending_ptr_defs.items) catch &.{};
+        defer if (indices.len > 0) seat.wm.gpa.free(indices);
+        seat.pending_ptr_defs.clearRetainingCapacity();
+
+        for (indices) |idx| {
+            if (idx < seat.wm.pointer_bindings.items.len) {
+                const cmd = seat.wm.pointer_bindings.items[idx].cmd;
+                if (cmd.len > 0 and mem.eql(u8, cmd[0], "move-view")) {
+                    if (seat.hovered) |w| seat.startPointerMove(w);
+                } else if (cmd.len > 0 and mem.eql(u8, cmd[0], "resize-view")) {
+                    if (seat.hovered) |w| seat.startPointerResize(w, .{ .right = true, .bottom = true });
+                } else {
+                    var out_msg: ?[]u8 = null;
+                    command.run(seat.wm, seat, cmd, &out_msg) catch |err| {
+                        std.log.warn("pointer command failed: {s}", .{command.errToMsg(err)});
+                    };
+                    if (out_msg) |m| seat.wm.gpa.free(m);
+                }
+            }
+        }
+    }
+
+    // Update interactive pointer op
+    switch (seat.op) {
+        .none => {},
+        .move => |m| {
+            if (seat.op_release) {
+                seat.obj.opEnd();
+                seat.op = .none;
+            } else {
+                const nx = m.start_x + seat.op_dx;
+                const ny = m.start_y + seat.op_dy;
+                m.window.x = nx;
+                m.window.y = ny;
+                if (m.window.float_geo) |*fg| {
+                    fg.x = nx;
+                    fg.y = ny;
+                }
+            }
+        },
+        .resize => |r| {
+            if (seat.op_release) {
+                r.window.obj.informResizeEnd();
+                seat.obj.opEnd();
+                seat.op = .none;
+            } else {
+                var w = r.start_w;
+                var h = r.start_h;
+                if (r.edges.left) w -= seat.op_dx;
+                if (r.edges.right) w += seat.op_dx;
+                if (r.edges.top) h -= seat.op_dy;
+                if (r.edges.bottom) h += seat.op_dy;
+                w = @max(50, w);
+                h = @max(50, h);
+                if (r.window.float_geo) |*fg| {
+                    fg.width = w;
+                    fg.height = h;
+                }
+                r.window.proposeDimensions(w, h);
+            }
+        },
+    }
+    seat.op_release = false;
+
+    seat.syncBindings();
+}
+
+pub fn render(seat: *Seat) void {
+    switch (seat.op) {
+        .none => {},
+        .move => |m| {
+            const nx = m.start_x + seat.op_dx;
+            const ny = m.start_y + seat.op_dy;
+            m.window.x = nx;
+            m.window.y = ny;
+            m.window.node.setPosition(nx, ny);
+        },
+        .resize => |r| {
+            var nx = r.start_x;
+            var ny = r.start_y;
+            if (r.edges.left) nx += r.start_w - r.window.width;
+            if (r.edges.top) ny += r.start_h - r.window.height;
+            r.window.x = nx;
+            r.window.y = ny;
+            r.window.node.setPosition(nx, ny);
+        },
+    }
 }
 
 fn listener(_: *river.SeatV1, event: river.SeatV1.Event, seat: *Seat) void {
     switch (event) {
         .removed => seat.removed = true,
-        .window_interaction => |ev| {
-            seat.interacted = if (ev.window) |w|
-                @ptrCast(@alignCast(w.getUserData()))
-            else
-                null;
+        .pointer_enter => |ev| {
+            seat.hovered = if (ev.window) |w| @ptrCast(@alignCast(w.getUserData())) else null;
+            seat.hover_changed = true;
         },
+        .pointer_leave => {
+            seat.hovered = null;
+        },
+        .pointer_position => {
+            seat.pointer_moved = true;
+        },
+        .window_interaction => |ev| {
+            seat.interacted = if (ev.window) |w| @ptrCast(@alignCast(w.getUserData())) else null;
+        },
+        .op_delta => |ev| {
+            seat.op_dx = ev.dx;
+            seat.op_dy = ev.dy;
+        },
+        .op_release => seat.op_release = true,
         else => {},
     }
 }

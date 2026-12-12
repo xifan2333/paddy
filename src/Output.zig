@@ -1,4 +1,5 @@
 const std = @import("std");
+const mem = std.mem;
 const wayland = @import("wayland");
 const wl = wayland.client.wl;
 const river = wayland.client.river;
@@ -9,9 +10,19 @@ const Wm = @import("Wm.zig");
 
 const Output = @This();
 
+pub const AttachMode = union(enum) {
+    top,
+    bottom,
+    above,
+    below,
+    after: u32,
+};
+
 wm: *Wm,
 obj: *river.OutputV1,
+wl_output: ?*wl.Output = null,
 layer_shell: ?*river.LayerShellOutputV1 = null,
+name: ?[]u8 = null,
 
 link: wl.list.Link = undefined,
 
@@ -23,6 +34,7 @@ non_exclusive_area: ?Layout.Rect = null,
 
 tags: u32 = 1 << 0,
 previous_tags: u32 = 1 << 0,
+attach_mode: ?AttachMode = null,
 layout_cfg: Layout.Config = .{},
 
 /// Window management / layout order (river-classic wm_stack).
@@ -45,6 +57,7 @@ pub fn create(wm: *Wm, river_output: *river.OutputV1) !*Output {
         .wm = wm,
         .obj = river_output,
         .layer_shell = ls_out,
+        .layout_cfg = wm.default_layout_cfg,
     };
     output.link.init();
     output.wm_stack.init();
@@ -60,19 +73,71 @@ pub fn create(wm: *Wm, river_output: *river.OutputV1) !*Output {
 }
 
 pub fn destroy(output: *Output) void {
+    if (output.name) |n| output.wm.gpa.free(n);
+    if (output.wl_output) |wo| wo.release();
     if (output.layer_shell) |lo| lo.destroy();
     output.obj.destroy();
     output.link.remove();
     output.wm.gpa.destroy(output);
 }
 
-pub fn attachWindow(output: *Output, window: *Window) void {
+pub fn effectiveAttachMode(output: *const Output) AttachMode {
+    return output.attach_mode orelse output.wm.default_attach_mode;
+}
+
+pub fn attachWindow(output: *Output, window: *Window, mode: AttachMode, focused: ?*Window) void {
     if (window.output != null) {
         window.wm_stack_link.remove();
         window.focus_stack_link.remove();
     }
     window.output = output;
-    output.wm_stack.prepend(window);
+
+    switch (mode) {
+        .top => output.wm_stack.prepend(window),
+        .bottom => output.wm_stack.append(window),
+        .above => {
+            if (focused) |f| {
+                if (f.output == output and f != window) {
+                    f.wm_stack_link.prev.?.insert(&window.wm_stack_link);
+                } else {
+                    output.wm_stack.prepend(window);
+                }
+            } else {
+                output.wm_stack.prepend(window);
+            }
+        },
+        .below => {
+            if (focused) |f| {
+                if (f.output == output and f != window) {
+                    f.wm_stack_link.insert(&window.wm_stack_link);
+                } else {
+                    output.wm_stack.append(window);
+                }
+            } else {
+                output.wm_stack.append(window);
+            }
+        },
+        .after => |n| {
+            var count: u32 = 0;
+            var it = output.wm_stack.iterator(.forward);
+            var anchor: ?*Window = null;
+            while (it.next()) |w| {
+                if (w.isVisible()) {
+                    count += 1;
+                    anchor = w;
+                    if (count >= n) break;
+                }
+            }
+            if (n == 0) {
+                output.wm_stack.prepend(window);
+            } else if (anchor) |a| {
+                a.wm_stack_link.insert(&window.wm_stack_link);
+            } else {
+                output.wm_stack.append(window);
+            }
+        },
+    }
+
     output.focus_stack.prepend(window);
 }
 
@@ -85,7 +150,17 @@ pub fn usableArea(output: *const Output) Layout.Rect {
     };
 }
 
+pub fn fullscreenWindow(output: *Output) ?*Window {
+    var it = output.focus_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (w.isVisible() and w.fullscreen) return w;
+    }
+    return null;
+}
+
 pub fn arrange(output: *Output) void {
+    if (output.fullscreenWindow() != null) return;
+
     var tiled: std.ArrayList(*Window) = .empty;
     defer tiled.deinit(output.wm.gpa);
 
@@ -125,6 +200,23 @@ fn listener(_: *river.OutputV1, event: river.OutputV1.Event, output: *Output) vo
         .dimensions => |ev| {
             output.width = ev.width;
             output.height = ev.height;
+        },
+        .wl_output => |ev| {
+            if (output.wm.registry) |reg| {
+                const wo = reg.bind(ev.name, wl.Output, 4) catch return;
+                output.wl_output = wo;
+                wo.setListener(*Output, wlOutputListener, output);
+            }
+        },
+        else => {},
+    }
+}
+
+fn wlOutputListener(_: *wl.Output, event: wl.Output.Event, output: *Output) void {
+    switch (event) {
+        .name => |ev| {
+            if (output.name) |old| output.wm.gpa.free(old);
+            output.name = output.wm.gpa.dupe(u8, mem.span(ev.name)) catch null;
         },
         else => {},
     }

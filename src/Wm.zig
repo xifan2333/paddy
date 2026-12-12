@@ -1,18 +1,66 @@
 const std = @import("std");
+const c = std.c;
+const mem = std.mem;
 const wayland = @import("wayland");
 const wl = wayland.client.wl;
 const river = wayland.client.river;
 
+const command = @import("command.zig");
+const Layout = @import("Layout.zig");
 const Output = @import("Output.zig");
+const Rule = @import("Rule.zig");
 const Seat = @import("Seat.zig");
 const Window = @import("Window.zig");
 
 const Wm = @This();
 
-gpa: std.mem.Allocator,
-io: std.Io,
+pub const FocusFollowsCursor = enum {
+    disabled,
+    normal,
+    always,
+};
 
+pub const CursorWarp = enum {
+    disabled,
+    on_output_change,
+    on_focus_change,
+};
+
+pub const KeyBindingDef = struct {
+    mode: []u8,
+    modifiers: river.SeatV1.Modifiers,
+    keysym: u32,
+    layout_override: ?u32 = null,
+    release: bool = false,
+    cmd: [][]u8,
+
+    pub fn deinit(self: *KeyBindingDef, gpa: mem.Allocator) void {
+        gpa.free(self.mode);
+        for (self.cmd) |tok| gpa.free(tok);
+        gpa.free(self.cmd);
+    }
+};
+
+pub const PointerBindingDef = struct {
+    mode: []u8,
+    modifiers: river.SeatV1.Modifiers,
+    button: u32,
+    cmd: [][]u8,
+
+    pub fn deinit(self: *PointerBindingDef, gpa: mem.Allocator) void {
+        gpa.free(self.mode);
+        for (self.cmd) |tok| gpa.free(tok);
+        gpa.free(self.cmd);
+    }
+};
+
+gpa: mem.Allocator,
+io: std.Io,
+environ: *const std.process.Environ.Map,
+
+registry: ?*wl.Registry = null,
 obj: *river.WindowManagerV1,
+wm_version: u32,
 xkb_bindings: *river.XkbBindingsV1,
 layer_shell: ?*river.LayerShellV1,
 
@@ -20,30 +68,64 @@ outputs: wl.list.Head(Output, .link) = undefined,
 windows: wl.list.Head(Window, .link) = undefined,
 seats: wl.list.Head(Seat, .link) = undefined,
 
+/// Fallback tag state used only while zero outputs are connected.
+fallback_tags: u32 = 1 << 0,
+spawn_tagmask: u32 = 0xffffffff,
+default_attach_mode: Output.AttachMode = .top,
+default_layout_cfg: Layout.Config = .{},
+
 border_width: i32 = 2,
 border_focused: [4]u32 = .{ 0x7a7a7a7a, 0xa2a2a2a2, 0xf7f7f7f7, 0xffffffff },
 border_unfocused: [4]u32 = .{ 0x41414141, 0x48484848, 0x68686868, 0xffffffff },
+border_urgent: [4]u32 = .{ 0xf7f7f7f7, 0x76767676, 0x8e8e8e8e, 0xffffffff },
+
+focus_follows_cursor: FocusFollowsCursor = .disabled,
+cursor_warp: CursorWarp = .disabled,
+xcursor_theme: ?[:0]u8 = null,
+xcursor_size: u32 = 24,
+xcursor_generation: u64 = 0,
+
+modes: std.ArrayList([]u8) = .empty,
+active_mode: []u8 = undefined,
+pre_lock_mode: ?[]u8 = null,
+key_bindings: std.ArrayList(KeyBindingDef) = .empty,
+pointer_bindings: std.ArrayList(PointerBindingDef) = .empty,
+bindings_generation: u64 = 1,
+
+rules: std.ArrayList(Rule) = .empty,
 
 running: bool = true,
+pending_exit_session: bool = false,
 
 pub fn init(
     wm: *Wm,
-    gpa: std.mem.Allocator,
+    gpa: mem.Allocator,
     io: std.Io,
+    environ: *const std.process.Environ.Map,
+    registry: *wl.Registry,
     obj: *river.WindowManagerV1,
+    wm_version: u32,
     xkb_bindings: *river.XkbBindingsV1,
     layer_shell: ?*river.LayerShellV1,
-) void {
+) !void {
     wm.* = .{
         .gpa = gpa,
         .io = io,
+        .environ = environ,
+        .registry = registry,
         .obj = obj,
+        .wm_version = wm_version,
         .xkb_bindings = xkb_bindings,
         .layer_shell = layer_shell,
     };
     wm.outputs.init();
     wm.windows.init();
     wm.seats.init();
+
+    try wm.declareMode("normal");
+    try wm.declareMode("locked");
+    wm.active_mode = try gpa.dupe(u8, "normal");
+
     obj.setListener(*Wm, listener, wm);
 }
 
@@ -51,9 +133,132 @@ pub fn deinit(wm: *Wm) void {
     while (wm.seats.first()) |s| s.destroy();
     while (wm.windows.first()) |w| w.destroy();
     while (wm.outputs.first()) |o| o.destroy();
+    wm.clearConfigurableState();
+    for (wm.modes.items) |m| wm.gpa.free(m);
+    wm.modes.deinit(wm.gpa);
+    wm.gpa.free(wm.active_mode);
+    if (wm.pre_lock_mode) |m| wm.gpa.free(m);
+    if (wm.xcursor_theme) |t| wm.gpa.free(t);
+    wm.key_bindings.deinit(wm.gpa);
+    wm.pointer_bindings.deinit(wm.gpa);
+    wm.rules.deinit(wm.gpa);
+}
+
+pub fn clearConfigurableState(wm: *Wm) void {
+    for (wm.key_bindings.items) |*b| b.deinit(wm.gpa);
+    wm.key_bindings.clearRetainingCapacity();
+    for (wm.pointer_bindings.items) |*b| b.deinit(wm.gpa);
+    wm.pointer_bindings.clearRetainingCapacity();
+    for (wm.rules.items) |*r| r.deinit(wm.gpa);
+    wm.rules.clearRetainingCapacity();
+    wm.bindings_generation += 1;
+}
+
+pub fn declareMode(wm: *Wm, name: []const u8) !void {
+    for (wm.modes.items) |m| {
+        if (mem.eql(u8, m, name)) return;
+    }
+    try wm.modes.append(wm.gpa, try wm.gpa.dupe(u8, name));
+}
+
+pub fn hasMode(wm: *const Wm, name: []const u8) bool {
+    for (wm.modes.items) |m| {
+        if (mem.eql(u8, m, name)) return true;
+    }
+    return false;
+}
+
+pub fn enterMode(wm: *Wm, name: []const u8) !void {
+    if (!wm.hasMode(name)) return error.InvalidValue;
+    if (mem.eql(u8, wm.active_mode, name)) return;
+    const dup = try wm.gpa.dupe(u8, name);
+    wm.gpa.free(wm.active_mode);
+    wm.active_mode = dup;
+    wm.bindings_generation += 1;
+}
+
+pub fn findOutputByName(wm: *Wm, name: []const u8) ?*Output {
+    var it = wm.outputs.iterator(.forward);
+    while (it.next()) |o| {
+        if (o.name) |n| {
+            if (mem.eql(u8, n, name)) return o;
+        }
+    }
+    return null;
+}
+
+pub fn primarySeat(wm: *Wm) ?*Seat {
+    return wm.seats.first();
+}
+
+pub fn markDirty(wm: *Wm) void {
+    wm.obj.manageDirty();
+}
+
+pub fn spawnInit(wm: *Wm, is_reload: bool) void {
+    const init_path = blk: {
+        if (wm.environ.get("XDG_CONFIG_HOME")) |cfg| {
+            break :blk std.fmt.allocPrintSentinel(wm.gpa, "{s}/paddy/init", .{cfg}, 0) catch return;
+        } else if (wm.environ.get("HOME")) |home| {
+            break :blk std.fmt.allocPrintSentinel(wm.gpa, "{s}/.config/paddy/init", .{home}, 0) catch return;
+        } else {
+            return;
+        }
+    };
+    defer wm.gpa.free(init_path);
+
+    if (c.access(init_path.ptr, c.X_OK) != 0) {
+        if (!is_reload) {
+            std.log.info("no executable init script at {s}; installing minimal fallback bindings", .{init_path});
+            wm.installFallbackBindings();
+        }
+        return;
+    }
+
+    var env_copy = wm.environ.clone(wm.gpa) catch return;
+    defer env_copy.deinit();
+    if (is_reload) {
+        env_copy.put("PADDY_RELOAD", "1") catch {};
+    }
+
+    _ = std.process.spawn(wm.io, .{
+        .argv = &.{init_path},
+        .environ_map = &env_copy,
+    }) catch |err| {
+        std.log.err("failed to spawn init script {s}: {}", .{ init_path, err });
+    };
+}
+
+fn installFallbackBindings(wm: *Wm) void {
+    var msg: ?[]u8 = null;
+    const cmds = [_][]const []const u8{
+        &.{ "map", "normal", "Super", "Return", "spawn", "foot" },
+        &.{ "map", "normal", "Super", "q", "close" },
+        &.{ "map", "normal", "Super+Shift", "e", "exit" },
+    };
+    for (cmds) |tokens| {
+        command.run(wm, wm.primarySeat(), tokens, &msg) catch {};
+        if (msg) |m| {
+            wm.gpa.free(m);
+            msg = null;
+        }
+    }
+}
+
+pub fn handleIpcCommand(wm: *Wm, tokens: []const []const u8, out_msg: *?[]u8) command.Error!void {
+    try command.run(wm, wm.primarySeat(), tokens, out_msg);
+    wm.markDirty();
 }
 
 fn manageStart(wm: *Wm) void {
+    if (wm.pending_exit_session) {
+        wm.pending_exit_session = false;
+        if (wm.wm_version >= 4) wm.obj.exitSession();
+        wm.running = false;
+        wm.obj.manageFinish();
+        return;
+    }
+
     // 1. Clean up closed windows, removed outputs, and removed seats.
     {
         var it = wm.windows.safeIterator(.forward);
@@ -62,7 +267,9 @@ fn manageStart(wm: *Wm) void {
             var sit = wm.seats.iterator(.forward);
             while (sit.next()) |s| {
                 if (s.focused == w) s.focused = null;
+                if (s.hovered == w) s.hovered = null;
                 if (s.interacted == w) s.interacted = null;
+                s.cancelOpForWindow(w);
             }
             w.destroy();
         }
@@ -75,20 +282,24 @@ fn manageStart(wm: *Wm) void {
             while (sit.next()) |s| {
                 if (s.focused_output == o) s.focused_output = null;
             }
-            // Find a successor output before destroying.
+            // Deterministic spatial successor: smallest (x, y).
             var successor: ?*Output = null;
             var oit = wm.outputs.iterator(.forward);
             while (oit.next()) |cand| {
-                if (cand != o and !cand.removed) {
+                if (cand == o or cand.removed) continue;
+                if (successor) |cur| {
+                    if (cand.x < cur.x or (cand.x == cur.x and cand.y < cur.y)) {
+                        successor = cand;
+                    }
+                } else {
                     successor = cand;
-                    break;
                 }
             }
             var wit = wm.windows.iterator(.forward);
             while (wit.next()) |w| {
                 if (w.output == o) {
                     if (successor) |succ| {
-                        succ.attachWindow(w);
+                        succ.attachWindow(w, .bottom, null);
                     } else {
                         w.wm_stack_link.remove();
                         w.focus_stack_link.remove();
@@ -102,6 +313,8 @@ fn manageStart(wm: *Wm) void {
                     succ.previous_tags = succ.tags;
                     succ.tags = merged;
                 }
+            } else {
+                wm.fallback_tags = o.tags;
             }
             o.destroy();
         }
@@ -114,28 +327,31 @@ fn manageStart(wm: *Wm) void {
     }
 
     // 2. Attach newly created or unassigned windows to the focused output.
-    const default_out: ?*Output = if (wm.seats.first()) |s|
+    const primary = wm.primarySeat();
+    const default_out: ?*Output = if (primary) |s|
         s.focused_output orelse wm.outputs.first()
     else
         wm.outputs.first();
 
     var newly_focused: ?*Window = null;
     if (default_out) |out| {
+        const focused_win = if (primary) |s| s.focused else null;
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| {
             if (w.output == null) {
-                w.tags = out.tags;
-                out.attachWindow(w);
+                const masked = out.tags & wm.spawn_tagmask;
+                w.tags = if (masked != 0) masked else out.tags;
+                out.attachWindow(w, out.effectiveAttachMode(), focused_win);
                 if (w.new) newly_focused = w;
             }
         }
     }
 
-    // 3. Process seat input actions and interactions.
+    // 3. Process seat actions, interactions, pointer ops, and bindings sync.
     {
         var sit = wm.seats.iterator(.forward);
         while (sit.next()) |s| {
-            if (newly_focused) |w| s.focusWindow(w);
+            if (newly_focused) |w| s.focusWindow(w, false);
             s.manage();
         }
     }
@@ -146,7 +362,7 @@ fn manageStart(wm: *Wm) void {
         while (oit.next()) |o| o.arrange();
     }
 
-    // 5. Propose window dimensions and apply initial capabilities.
+    // 5. Propose window dimensions and apply capabilities/rules/fullscreen/close.
     {
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| w.manage();
@@ -155,25 +371,34 @@ fn manageStart(wm: *Wm) void {
     // 6. Reconcile seat focus after tag/window changes.
     {
         var sit = wm.seats.iterator(.forward);
-        while (sit.next()) |s| s.focusWindow(null);
+        while (sit.next()) |s| s.focusWindow(null, false);
     }
 
     wm.obj.manageFinish();
 }
 
 fn renderStart(wm: *Wm) void {
-    var wit = wm.windows.iterator(.forward);
-    while (wit.next()) |w| {
-        var is_focused = false;
-        var sit = wm.seats.iterator(.forward);
-        while (sit.next()) |s| {
-            if (s.focused == w) {
-                is_focused = true;
-                break;
+    // Render tiled windows first, then floating windows above them.
+    for ([_]bool{ false, true }) |want_floating| {
+        var wit = wm.windows.iterator(.forward);
+        while (wit.next()) |w| {
+            if (w.floating != want_floating) continue;
+            var is_focused = false;
+            var sit = wm.seats.iterator(.forward);
+            while (sit.next()) |s| {
+                if (s.focused == w) {
+                    is_focused = true;
+                    break;
+                }
             }
+            w.render(is_focused);
+            if (want_floating and w.isVisible()) w.node.placeTop();
         }
-        w.render(is_focused);
     }
+
+    var sit = wm.seats.iterator(.forward);
+    while (sit.next()) |s| s.render();
+
     wm.obj.renderFinish();
 }
 
@@ -186,21 +411,37 @@ fn listener(_: *river.WindowManagerV1, event: river.WindowManagerV1.Event, wm: *
         .finished => wm.running = false,
         .manage_start => wm.manageStart(),
         .render_start => wm.renderStart(),
+        .session_locked => {
+            if (wm.pre_lock_mode) |old| wm.gpa.free(old);
+            wm.pre_lock_mode = wm.gpa.dupe(u8, wm.active_mode) catch null;
+            wm.enterMode("locked") catch {};
+        },
+        .session_unlocked => {
+            if (wm.pre_lock_mode) |prev| {
+                wm.enterMode(prev) catch {};
+                wm.gpa.free(prev);
+                wm.pre_lock_mode = null;
+            } else {
+                wm.enterMode("normal") catch {};
+            }
+        },
         .window => |ev| {
             _ = Window.create(wm, ev.id) catch |err| {
                 std.log.err("failed to create window: {}", .{err});
             };
         },
         .output => |ev| {
-            _ = Output.create(wm, ev.id) catch |err| {
+            const was_empty = (wm.outputs.first() == null);
+            const out = Output.create(wm, ev.id) catch |err| {
                 std.log.err("failed to create output: {}", .{err});
+                return;
             };
+            if (was_empty) out.tags = wm.fallback_tags;
         },
         .seat => |ev| {
             _ = Seat.create(wm, ev.id) catch |err| {
                 std.log.err("failed to create seat: {}", .{err});
             };
         },
-        else => {},
     }
 }
