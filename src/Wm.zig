@@ -209,6 +209,17 @@ pub fn findOutputByName(wm: *Wm, name: []const u8) ?*Output {
     return null;
 }
 
+pub fn outputAt(wm: *Wm, px: i32, py: i32) ?*Output {
+    var it = wm.outputs.iterator(.forward);
+    while (it.next()) |o| {
+        if (o.removed) continue;
+        if (px >= o.x and px < o.x + o.width and py >= o.y and py < o.y + o.height) {
+            return o;
+        }
+    }
+    return null;
+}
+
 pub fn primarySeat(wm: *Wm) ?*Seat {
     return wm.seats.first();
 }

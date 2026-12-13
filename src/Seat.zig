@@ -465,17 +465,31 @@ pub fn manage(seat: *Seat) void {
     switch (seat.op) {
         .none => {},
         .move => |m| {
+            const nx = m.start_x + seat.op_dx;
+            const ny = m.start_y + seat.op_dy;
+            m.window.x = nx;
+            m.window.y = ny;
+            if (m.window.float_geo) |*fg| {
+                fg.x = nx;
+                fg.y = ny;
+            }
             if (seat.op_release) {
                 seat.obj.opEnd();
                 seat.op = .none;
-            } else {
-                const nx = m.start_x + seat.op_dx;
-                const ny = m.start_y + seat.op_dy;
-                m.window.x = nx;
-                m.window.y = ny;
-                if (m.window.float_geo) |*fg| {
-                    fg.x = nx;
-                    fg.y = ny;
+                const w_box = m.window.currentBox();
+                const cx = nx + @divTrunc(w_box.width, 2);
+                const cy = ny + @divTrunc(w_box.height, 2);
+                if (seat.wm.outputAt(cx, cy)) |dest| {
+                    if (dest != m.window.output) {
+                        if (m.window.tags != Window.TAG_ALL and (m.window.tags & Window.TAG_SCRATCHPAD) == 0) {
+                            m.window.tags = dest.tags;
+                        }
+                        if (m.window.isCollapsible()) {
+                            dest.floating_hidden_tags &= ~m.window.tags;
+                        }
+                        dest.attachWindow(m.window, dest.effectiveAttachMode(), null);
+                        seat.focusOutput(dest, true);
+                    }
                 }
             }
         },
@@ -504,15 +518,26 @@ pub fn manage(seat: *Seat) void {
             if (seat.op_release) {
                 seat.obj.opEnd();
                 seat.op = .none;
-            } else if (m.window.output) |out| {
+            } else {
                 const px = m.start_px + seat.op_dx;
                 const py = m.start_py + seat.op_dy;
-                var it = out.wm_stack.iterator(.forward);
-                while (it.next()) |cand| {
-                    if (cand == m.window or !cand.isVisible() or cand.floating or cand.fullscreen) continue;
-                    if (cand.target.contains(px, py)) {
-                        m.window.wm_stack_link.swapWith(&cand.wm_stack_link);
-                        break;
+                if (seat.wm.outputAt(px, py)) |dest| {
+                    if (dest != m.window.output) {
+                        if (m.window.tags != Window.TAG_ALL and (m.window.tags & Window.TAG_SCRATCHPAD) == 0) {
+                            m.window.tags = dest.tags;
+                        }
+                        dest.attachWindow(m.window, dest.effectiveAttachMode(), null);
+                        seat.focusOutput(dest, true);
+                    }
+                }
+                if (m.window.output) |out| {
+                    var it = out.wm_stack.iterator(.forward);
+                    while (it.next()) |cand| {
+                        if (cand == m.window or !cand.isVisible() or cand.floating or cand.fullscreen) continue;
+                        if (cand.target.contains(px, py)) {
+                            m.window.wm_stack_link.swapWith(&cand.wm_stack_link);
+                            break;
+                        }
                     }
                 }
             }
