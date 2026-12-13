@@ -1,0 +1,143 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version override (e.g. 0.1.0)"
+        required: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: ver
+        shell: bash
+        run: |
+          zon_version=$(sed -n 's/^[[:space:]]*\.version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' build.zig.zon | head -1)
+
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            version="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF_NAME}" =~ ^v ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${zon_version}"
+          fi
+
+          if [[ "${version}" != "${zon_version}" ]]; then
+            echo "Target version (${version}) does not match build.zig.zon version (${zon_version})" >&2
+            exit 1
+          fi
+
+          tag="v${version}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  build-binary:
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev pkg-config
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests
+        run: zig build test
+
+      - name: Build release binary
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          version="${{ needs.meta.outputs.version }}"
+          archive_dir="paddy-${version}-x86_64-unknown-linux-gnu"
+          archive_name="${archive_dir}.tar.gz"
+
+          mkdir -p "dist/${archive_dir}"
+          cp zig-out/bin/paddy "dist/${archive_dir}/"
+          strip "dist/${archive_dir}/paddy"
+          cp README.md LICENSE "dist/${archive_dir}/"
+          if [[ -d examples ]]; then
+            cp -r examples "dist/${archive_dir}/"
+          fi
+
+          cd dist
+          tar -czvf "${archive_name}" "${archive_dir}"
+          sha256sum "${archive_name}" > "${archive_name}.sha256"
+          cd ..
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-archive
+          path: dist/paddy-*.tar.gz*
+
+  publish-github-release:
+    needs: [meta, build-binary]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-archive
+          path: dist
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cd ..
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: paddy ${{ needs.meta.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/SHA256SUMS
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  trigger-channels:
+    needs: [meta, publish-github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dispatch channels workflow for Arch AUR
+        env:
+          GH_TOKEN: ${{ secrets.AUR_AUTO_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          gh workflow run channels.yml \
+            --field ref="${{ needs.meta.outputs.tag }}" \
+            --field version="${{ needs.meta.outputs.version }}" || echo "Channels dispatch skipped"

@@ -1,0 +1,67 @@
+name: channels
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Release tag (e.g. v0.1.0)"
+        required: false
+        type: string
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: false
+        type: string
+      dry_run:
+        description: "Dry-run mode (skip actual AUR publishing)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: channels-aur-paddy-bin
+  cancel-in-progress: false
+
+jobs:
+  aur:
+    runs-on: ubuntu-latest
+    steps:
+      # aur-auto (pkgs/paddy-bin/upstream.sh) queries /releases/latest to build aur/paddy-bin.
+      - name: Query latest GitHub release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest_tag=$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName 2>/dev/null || true)
+          if [[ -z "${latest_tag}" ]]; then
+            echo "No release found on ${{ github.repository }}" >&2
+            exit 1
+          fi
+          version="${latest_tag#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${latest_tag}" >> "$GITHUB_OUTPUT"
+          echo "Latest release identified: ${latest_tag} (version ${version}) for aur/paddy-bin"
+
+      # aur-auto supports skip_publish=true to perform full packaging validation without pushing to AUR.
+      - name: Trigger AUR paddy-bin publish
+        env:
+          GH_TOKEN: ${{ secrets.AUR_AUTO_PAT }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [[ -z "${GH_TOKEN}" ]]; then
+            echo "AUR_AUTO_PAT secret is not set; skipping automated downstream dispatch."
+            exit 0
+          fi
+          extra_args=()
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            extra_args+=(--field skip_publish=true)
+            echo "Dry-run enabled: forwarding skip_publish=true to aur-auto."
+          fi
+          echo "Triggering aur-auto for paddy-bin (target version: ${{ steps.release.outputs.version }})..."
+          gh workflow run build-and-publish.yml \
+            --repo xifan2333/aur-auto \
+            --field package=paddy-bin \
+            --field force=true \
+            "${extra_args[@]}"
