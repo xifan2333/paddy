@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Window overview switcher for paddy using fuzzel --dmenu and live thumbnails from paddy-thumbs.
+set -euo pipefail
+
+thumb_dir="$(mktemp -d /dev/shm/paddy-thumbs.XXXXXX)"
+trap 'rm -rf -- "$thumb_dir"' EXIT
+
+# Capture live thumbnails for all toplevel windows into /dev/shm (in-memory, ~30-50ms).
+if command -v paddy-thumbs >/dev/null 2>&1; then
+	paddy-thumbs "$thumb_dir" 128 || true
+fi
+
+windows_json="$(paddy list-windows)"
+count="$(printf '%s' "$windows_json" | jq 'length')"
+if [[ "$count" -eq 0 ]]; then
+	exit 0
+fi
+
+# Build parallel id list and fuzzel dmenu lines (`label\0icon\x1f<thumb.png>,<app_id>`).
+mapfile -t ids < <(printf '%s' "$windows_json" | jq -r '.[] | (.identifier // (.id | tostring))')
+
+selection="$(
+	printf '%s' "$windows_json" | jq -r --arg dir "$thumb_dir" '
+		.[] |
+		(
+			if .tags == 4294967295 then "pin"
+			elif ((.tags / 2147483648 | floor) % 2) == 1 then "S"
+			else
+				([range(0; 9) | select(((.tags // 0) / pow(2; .) | floor) % 2 == 1) | (. + 1 | tostring)] | join(","))
+			end
+		) as $tag |
+		(.app_id // "window") as $app |
+		(.title // $app) as $title |
+		(.identifier // "") as $ident |
+		(if $ident != "" then ($dir + "/" + $ident + ".png," + $app) else $app end) as $icon |
+		"[\($tag)] \($app) — \($title)\u0000icon\u001f\($icon)"
+	' | fuzzel --dmenu --index --prompt="Window > " --line-height=64px --width=55
+)" || exit 0
+
+if [[ -n "$selection" && "$selection" =~ ^[0-9]+$ && "$selection" -lt "${#ids[@]}" ]]; then
+	paddy focus-window "${ids[$selection]}"
+fi

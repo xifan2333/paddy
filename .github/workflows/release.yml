@@ -79,8 +79,8 @@ jobs:
           archive_name="${archive_dir}.tar.gz"
 
           mkdir -p "dist/${archive_dir}"
-          cp zig-out/bin/paddy "dist/${archive_dir}/"
-          strip "dist/${archive_dir}/paddy"
+          cp zig-out/bin/paddy zig-out/bin/paddy-thumbs "dist/${archive_dir}/"
+          strip "dist/${archive_dir}/paddy" "dist/${archive_dir}/paddy-thumbs"
           cp README.md LICENSE "dist/${archive_dir}/"
           if [[ -d examples ]]; then
             cp -r examples "dist/${archive_dir}/"

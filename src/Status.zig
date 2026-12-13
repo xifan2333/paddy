@@ -183,6 +183,57 @@ pub fn formatSnapshot(gpa: mem.Allocator, wm: *Wm) ![]u8 {
     return buf.toOwnedSlice(gpa);
 }
 
+/// Formats all live windows as a single-line JSON array for `paddy list-windows`.
+pub fn formatWindowList(gpa: mem.Allocator, wm: *Wm) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(gpa);
+
+    const primary = wm.primarySeat();
+    const focused_win: ?*Window = if (primary) |s| s.focused else null;
+
+    try buf.append(gpa, '[');
+    var first = true;
+    var wit = wm.windows.iterator(.forward);
+    while (wit.next()) |w| {
+        if (w.closed) continue;
+        if (!first) try buf.append(gpa, ',');
+        first = false;
+
+        try buf.print(gpa, "{{\"id\":{d},\"identifier\":", .{w.id});
+        if (w.identifier) |id_str| {
+            try appendJsonString(gpa, &buf, id_str);
+        } else {
+            try buf.appendSlice(gpa, "null");
+        }
+
+        try buf.appendSlice(gpa, ",\"output\":");
+        if (w.output) |o| {
+            if (o.name) |n| try appendJsonString(gpa, &buf, n) else try buf.appendSlice(gpa, "null");
+        } else {
+            try buf.appendSlice(gpa, "null");
+        }
+
+        try buf.print(
+            gpa,
+            ",\"tags\":{d},\"floating\":{},\"fullscreen\":{},\"focused\":{},\"app_id\":",
+            .{
+                w.tags,
+                w.floating,
+                w.fullscreen,
+                focused_win == w,
+            },
+        );
+        if (w.app_id) |a| try appendJsonString(gpa, &buf, a) else try buf.appendSlice(gpa, "null");
+
+        try buf.appendSlice(gpa, ",\"title\":");
+        if (w.title) |t| try appendJsonString(gpa, &buf, t) else try buf.appendSlice(gpa, "null");
+        try buf.append(gpa, '}');
+    }
+    try buf.append(gpa, ']');
+
+    return buf.toOwnedSlice(gpa);
+}
+
 test "appendJsonString escapes special chars" {
     const gpa = std.testing.allocator;
     var buf: std.ArrayList(u8) = .empty;

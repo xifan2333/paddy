@@ -39,6 +39,8 @@ const command_table = std.StaticStringMap(Handler).initComptime(.{
     .{ "toggle-floating-views", cmdToggleFloatingViews },
     .{ "toggle-fullscreen", cmdToggleFullscreen },
     .{ "focus-view", cmdFocusView },
+    .{ "focus-window", cmdFocusWindow },
+    .{ "list-windows", cmdListWindows },
     .{ "swap", cmdSwap },
     .{ "move", cmdMove },
     .{ "resize", cmdResize },
@@ -397,6 +399,57 @@ fn cmdFocusView(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
     if (findNeighborWindow(wm, out, cur, dir, skip_floating)) |target| {
         s.focusWindow(target, false);
     }
+}
+
+fn cmdListWindows(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
+    if (args.len > 1) return Error.TooManyArguments;
+    out.* = try Status.formatWindowList(wm.gpa, wm);
+}
+
+fn cmdFocusWindow(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+    if (args.len < 2) return Error.NotEnoughArguments;
+    if (args.len > 2) return Error.TooManyArguments;
+
+    const query = args[1];
+    const parsed_id = fmt.parseInt(u32, query, 10) catch null;
+
+    var found: ?*Window = null;
+    var wit = wm.windows.iterator(.forward);
+    while (wit.next()) |w| {
+        if (w.closed) continue;
+        if (w.identifier) |ident| {
+            if (mem.eql(u8, ident, query)) {
+                found = w;
+                break;
+            }
+        }
+        if (parsed_id) |pid| {
+            if (w.id == pid) {
+                found = w;
+                break;
+            }
+        }
+    }
+
+    const target = found orelse return Error.InvalidValue;
+    if (target.output) |out| {
+        // Ensure target window's tag is visible on its output.
+        if ((target.tags & out.tags) == 0 and target.tags != 0) {
+            if ((target.tags & Window.TAG_SCRATCHPAD) != 0) {
+                out.tags |= Window.TAG_SCRATCHPAD;
+            } else {
+                const lowest_bit: u32 = target.tags & (~target.tags +% 1);
+                if (lowest_bit != 0) {
+                    out.previous_tags = out.tags;
+                    out.tags = lowest_bit;
+                }
+            }
+        }
+        if (target.isCollapsible()) {
+            out.floating_hidden_tags &= ~target.tags;
+        }
+    }
+    if (seat) |s| s.focusWindow(target, false);
 }
 
 fn swapWmStackLinks(a: *Window, b: *Window) void {

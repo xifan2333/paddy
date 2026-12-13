@@ -71,6 +71,7 @@ broadcaster: Status.Broadcaster = undefined,
 outputs: wl.list.Head(Output, .link) = undefined,
 windows: wl.list.Head(Window, .link) = undefined,
 seats: wl.list.Head(Seat, .link) = undefined,
+next_window_id: u32 = 1,
 
 /// Fallback tag state used only while zero outputs are connected.
 fallback_tags: u32 = 1 << 0,

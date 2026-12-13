@@ -36,6 +36,7 @@ pub const FullscreenRequest = union(enum) {
 };
 
 wm: *Wm,
+id: u32,
 obj: *river.WindowV1,
 node: *river.NodeV1,
 
@@ -46,6 +47,7 @@ focus_stack_link: wl.list.Link = undefined,
 output: ?*Output = null,
 tags: u32 = 1 << 0,
 
+identifier: ?[]u8 = null,
 app_id: ?[]u8 = null,
 title: ?[]u8 = null,
 has_parent: bool = false,
@@ -90,8 +92,12 @@ pub fn create(wm: *Wm, river_window: *river.WindowV1) !*Window {
     const node = try river_window.getNode();
     errdefer node.destroy();
 
+    const id = wm.next_window_id;
+    wm.next_window_id += 1;
+
     window.* = .{
         .wm = wm,
+        .id = id,
         .obj = river_window,
         .node = node,
     };
@@ -110,6 +116,7 @@ pub fn destroy(window: *Window) void {
         window.focus_stack_link.remove();
         window.output = null;
     }
+    if (window.identifier) |s| window.wm.gpa.free(s);
     if (window.app_id) |s| window.wm.gpa.free(s);
     if (window.title) |s| window.wm.gpa.free(s);
     window.node.destroy();
@@ -517,6 +524,9 @@ fn listener(_: *river.WindowV1, event: river.WindowV1.Event, window: *Window) vo
                     .edges = ev.edges,
                 } };
             }
+        },
+        .identifier => |ev| {
+            replaceString(window.wm.gpa, &window.identifier, ev.identifier);
         },
         .capture_sessions => |ev| {
             window.capture_sessions = ev.count;
