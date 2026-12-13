@@ -336,7 +336,11 @@ pub fn proposeDimensions(window: *Window, width: i32, height: i32) void {
     window.obj.proposeDimensions(w, h);
 }
 
-pub fn manage(window: *Window) void {
+/// Phase 1 of manage sequence (runs BEFORE `Output.arrange()`):
+/// Applies rules, parent-floating, and pending fullscreen/pointer requests so
+/// `Output.arrange()` immediately sees final floating/fullscreen/tag/output state
+/// without ever tiling a floating window for one frame.
+pub fn prepareManage(window: *Window) void {
     if (window.new) {
         window.new = false;
         window.obj.setCapabilities(.{
@@ -348,6 +352,24 @@ pub fn manage(window: *Window) void {
         window.applyRules();
     }
 
+    switch (window.fullscreen_request) {
+        .none => {},
+        .enter => |out| window.setFullscreen(true, out),
+        .exit => window.setFullscreen(false, null),
+    }
+    window.fullscreen_request = .none;
+
+    switch (window.pointer_request) {
+        .none => {},
+        .move => |seat| seat.startPointerMove(window),
+        .resize => |req| req.seat.startPointerResize(window, req.edges),
+    }
+    window.pointer_request = .none;
+}
+
+/// Phase 2 of manage sequence (runs AFTER `Output.arrange()`):
+/// Emits protocol requests (`close`, `useSsd`/`useCsd`, `setTiled`, `fullscreen`, `proposeDimensions`).
+pub fn manage(window: *Window) void {
     if (window.pending_close) {
         window.pending_close = false;
         window.obj.close();
@@ -368,13 +390,6 @@ pub fn manage(window: *Window) void {
         });
     }
 
-    switch (window.fullscreen_request) {
-        .none => {},
-        .enter => |out| window.setFullscreen(true, out),
-        .exit => window.setFullscreen(false, null),
-    }
-    window.fullscreen_request = .none;
-
     if (window.fullscreen_dirty) {
         window.fullscreen_dirty = false;
         if (window.fullscreen) {
@@ -387,13 +402,6 @@ pub fn manage(window: *Window) void {
             window.obj.exitFullscreen();
         }
     }
-
-    switch (window.pointer_request) {
-        .none => {},
-        .move => |seat| seat.startPointerMove(window),
-        .resize => |req| req.seat.startPointerResize(window, req.edges),
-    }
-    window.pointer_request = .none;
 
     if (!window.isVisible() or window.fullscreen) return;
 

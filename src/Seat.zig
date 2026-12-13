@@ -99,7 +99,11 @@ bindings_generation: u64 = 0,
 xcursor_applied: u64 = 0,
 
 focused: ?*Window = null,
+sent_focused: ?*Window = null,
+focus_dirty: bool = false,
 focused_output: ?*Output = null,
+output_default_dirty: bool = false,
+pending_warp: ?struct { x: i32, y: i32 } = null,
 hovered: ?*Window = null,
 hover_changed: bool = false,
 pointer_moved: bool = false,
@@ -207,21 +211,32 @@ pub fn syncBindings(seat: *Seat) void {
     }
 }
 
+/// Pure in-memory update: protocol requests (`setDefault`, `pointerWarp`) are
+/// flushed exclusively in `commitFocus()` during `manageStart()`.
 pub fn focusOutput(seat: *Seat, output: ?*Output, from_pointer: bool) void {
     if (seat.focused_output == output) return;
     seat.focused_output = output;
+    seat.output_default_dirty = true;
+    seat.focus_dirty = true;
     if (output) |out| {
-        if (out.layer_shell) |lo| lo.setDefault();
         if (!from_pointer and seat.wm.cursor_warp != .disabled and seat.wm.wm_version >= 3) {
             const area = out.usableArea();
-            seat.obj.pointerWarp(area.x + @divTrunc(area.width, 2), area.y + @divTrunc(area.height, 2));
+            seat.pending_warp = .{
+                .x = area.x + @divTrunc(area.width, 2),
+                .y = area.y + @divTrunc(area.height, 2),
+            };
         }
     }
 }
 
+/// Pure in-memory focus resolution: safe to call from IPC commands outside
+/// `manageStart()`. Protocol requests are emitted solely by `commitFocus()`.
 pub fn focusWindow(seat: *Seat, target: ?*Window, from_pointer: bool) void {
     if (seat.layer_focus == .exclusive) {
-        seat.focused = null;
+        if (seat.focused != null) {
+            seat.focused = null;
+            seat.focus_dirty = true;
+        }
         return;
     }
 
@@ -231,8 +246,8 @@ pub fn focusWindow(seat: *Seat, target: ?*Window, from_pointer: bool) void {
 
     const out = seat.focused_output orelse {
         if (seat.focused != null) {
-            seat.obj.clearFocus();
             seat.focused = null;
+            seat.focus_dirty = true;
         }
         return;
     };
@@ -249,21 +264,60 @@ pub fn focusWindow(seat: *Seat, target: ?*Window, from_pointer: bool) void {
     };
 
     if (chosen) |w| {
-        const changed = (seat.focused != w);
-        if (changed) {
-            seat.obj.focusWindow(w.obj);
+        if (seat.focused != w) {
             seat.focused = w;
+            seat.focus_dirty = true;
             if (!from_pointer and seat.wm.cursor_warp == .on_focus_change and seat.wm.wm_version >= 3) {
                 const box = w.currentBox();
-                seat.obj.pointerWarp(box.x + @divTrunc(box.width, 2), box.y + @divTrunc(box.height, 2));
+                seat.pending_warp = .{
+                    .x = box.x + @divTrunc(box.width, 2),
+                    .y = box.y + @divTrunc(box.height, 2),
+                };
             }
         }
         w.focus_stack_link.remove();
         out.focus_stack.prepend(w);
-        w.node.placeTop();
     } else if (seat.focused != null) {
-        seat.obj.clearFocus();
         seat.focused = null;
+        seat.focus_dirty = true;
+    }
+}
+
+/// Emits focus, layer-shell default output, and pointer-warp protocol requests.
+/// MUST only be called during a `manage_start` .. `manage_finish` sequence.
+pub fn commitFocus(seat: *Seat) void {
+    seat.focusWindow(null, false);
+
+    if (seat.output_default_dirty) {
+        seat.output_default_dirty = false;
+        if (seat.focused_output) |out| {
+            if (out.layer_shell) |lo| lo.setDefault();
+        }
+    }
+
+    if (seat.pending_warp) |pos| {
+        seat.pending_warp = null;
+        if (seat.wm.wm_version >= 3) {
+            seat.obj.pointerWarp(pos.x, pos.y);
+        }
+    }
+
+    if (seat.layer_focus == .exclusive) {
+        seat.sent_focused = null;
+        seat.focus_dirty = false;
+        return;
+    }
+
+    if (seat.focus_dirty or seat.focused != seat.sent_focused) {
+        seat.focus_dirty = false;
+        if (seat.focused) |w| {
+            seat.obj.focusWindow(w.obj);
+            w.node.placeTop();
+            seat.sent_focused = w;
+        } else {
+            seat.obj.clearFocus();
+            seat.sent_focused = null;
+        }
     }
 }
 

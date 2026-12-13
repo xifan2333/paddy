@@ -299,7 +299,11 @@ fn manageStart(wm: *Wm) void {
             if (!w.closed) continue;
             var sit = wm.seats.iterator(.forward);
             while (sit.next()) |s| {
-                if (s.focused == w) s.focused = null;
+                if (s.focused == w) {
+                    s.focused = null;
+                    s.focus_dirty = true;
+                }
+                if (s.sent_focused == w) s.sent_focused = null;
                 if (s.hovered == w) s.hovered = null;
                 if (s.interacted == w) s.interacted = null;
                 s.cancelOpForWindow(w);
@@ -386,7 +390,13 @@ fn manageStart(wm: *Wm) void {
         }
     }
 
-    // 3. Ensure river-workspace-v1 groups exist and apply pending bar requests.
+    // 3. Apply initial window rules, parent-floating, and fullscreen/pointer requests BEFORE arranging.
+    {
+        var wit = wm.windows.iterator(.forward);
+        while (wit.next()) |w| w.prepareManage();
+    }
+
+    // 4. Ensure river-workspace-v1 groups exist and apply pending bar requests.
     if (wm.workspace_manager) |wsm| {
         var oit = wm.outputs.iterator(.forward);
         while (oit.next()) |o| {
@@ -397,7 +407,7 @@ fn manageStart(wm: *Wm) void {
         }
     }
 
-    // 4. Process seat actions, interactions, pointer ops, and bindings sync.
+    // 5. Process seat actions, interactions, pointer ops, and bindings sync.
     {
         var sit = wm.seats.iterator(.forward);
         while (sit.next()) |s| {
@@ -406,25 +416,25 @@ fn manageStart(wm: *Wm) void {
         }
     }
 
-    // 5. Arrange tiled windows on each output.
+    // 6. Arrange tiled windows on each output.
     {
         var oit = wm.outputs.iterator(.forward);
         while (oit.next()) |o| o.arrange();
     }
 
-    // 6. Propose window dimensions and apply capabilities/rules/fullscreen/close.
+    // 7. Emit window protocol requests (close, ssd, tiled, fullscreen, proposeDimensions).
     {
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| w.manage();
     }
 
-    // 7. Reconcile seat focus after tag/window changes.
+    // 8. Reconcile and commit seat focus/warp/layer-default protocol requests.
     {
         var sit = wm.seats.iterator(.forward);
-        while (sit.next()) |s| s.focusWindow(null, false);
+        while (sit.next()) |s| s.commitFocus();
     }
 
-    // 8. Sync workspace states before committing manage sequence.
+    // 9. Sync workspace states before committing manage sequence.
     {
         var oit = wm.outputs.iterator(.forward);
         while (oit.next()) |o| {
