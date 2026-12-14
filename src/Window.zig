@@ -59,6 +59,8 @@ fullscreen_output: ?*Output = null,
 ssd: bool = true,
 
 new: bool = true,
+app_id_rules_applied: bool = false,
+title_rules_applied: bool = false,
 closed: bool = false,
 pending_close: bool = false,
 ssd_dirty: bool = true,
@@ -287,9 +289,15 @@ pub fn snap(window: *Window, dir: enum { left, right, up, down }) void {
     window.position_initialized = true;
 }
 
-pub fn applyRules(window: *Window) void {
+pub const RuleScope = enum {
+    all,
+    title_only,
+};
+
+pub fn applyRules(window: *Window, scope: RuleScope) void {
     var explicit_float: ?bool = null;
     for (window.wm.rules.items) |*rule| {
+        if (scope == .title_only and rule.title == null) continue;
         if (!rule.matches(window.app_id, window.title)) continue;
         switch (rule.action) {
             .float => |v| explicit_float = v,
@@ -327,7 +335,7 @@ pub fn applyRules(window: *Window) void {
 
     if (explicit_float) |v| {
         window.setFloating(v);
-    } else if (window.has_parent) {
+    } else if (scope == .all and window.has_parent) {
         window.setFloating(true);
     }
 }
@@ -356,7 +364,9 @@ pub fn prepareManage(window: *Window) void {
             .fullscreen = true,
             .minimize = false,
         });
-        window.applyRules();
+        window.applyRules(.all);
+        if (window.app_id != null) window.app_id_rules_applied = true;
+        if (window.title != null) window.title_rules_applied = true;
     }
 
     switch (window.fullscreen_request) {
@@ -495,11 +505,17 @@ fn listener(_: *river.WindowV1, event: river.WindowV1.Event, window: *Window) vo
         },
         .app_id => |ev| {
             replaceString(window.wm.gpa, &window.app_id, ev.app_id);
-            if (!window.new) window.applyRules();
+            if (!window.new and !window.app_id_rules_applied and window.app_id != null) {
+                window.app_id_rules_applied = true;
+                window.applyRules(.all);
+            }
         },
         .title => |ev| {
             replaceString(window.wm.gpa, &window.title, ev.title);
-            if (!window.new) window.applyRules();
+            if (!window.new and !window.title_rules_applied and window.title != null) {
+                window.title_rules_applied = true;
+                window.applyRules(.title_only);
+            }
         },
         .parent => |ev| {
             window.has_parent = (ev.parent != null);
