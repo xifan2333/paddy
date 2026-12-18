@@ -7,7 +7,6 @@ const river = wayland.client.river;
 
 const command = @import("command.zig");
 const Ipc = @import("Ipc.zig");
-const Status = @import("Status.zig");
 const Wm = @import("Wm.zig");
 
 const Globals = struct {
@@ -123,16 +122,9 @@ fn handleIpcConnections(wm: *Wm, ipc: *const Ipc) void {
         };
         defer wm.gpa.free(tokens);
 
-        const is_subscribe = (tokens.len == 1 and mem.eql(u8, tokens[0], "subscribe")) or
-            (tokens.len == 2 and mem.eql(u8, tokens[0], "status") and mem.eql(u8, tokens[1], "--stream"));
-        if (is_subscribe) {
-            const snap = Status.formatSnapshot(wm.gpa, wm) catch {
-                _ = c.close(client_fd);
-                continue;
-            };
-            defer wm.gpa.free(snap);
+        if (Ipc.parseStreamRequest(tokens)) |req| {
             // Ownership of client_fd transfers to broadcaster.
-            wm.broadcaster.addSubscriber(client_fd, snap);
+            wm.broadcaster.addSubscriber(wm, client_fd, req.output_filter);
             continue;
         }
 
@@ -177,5 +169,6 @@ test {
     _ = @import("Ipc.zig");
     _ = @import("Rule.zig");
     _ = @import("Status.zig");
+    _ = @import("Window.zig");
     _ = @import("command.zig");
 }

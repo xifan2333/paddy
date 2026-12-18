@@ -221,6 +221,25 @@ pub fn outputAt(wm: *Wm, px: i32, py: i32) ?*Output {
     return null;
 }
 
+pub fn nearestOutput(wm: *Wm, px: i32, py: i32) ?*Output {
+    var best: ?*Output = null;
+    var best_dist: i64 = std.math.maxInt(i64);
+    var it = wm.outputs.iterator(.forward);
+    while (it.next()) |o| {
+        if (o.removed or o.width <= 0 or o.height <= 0) continue;
+        const cx = std.math.clamp(px, o.x, o.x + o.width - 1);
+        const cy = std.math.clamp(py, o.y, o.y + o.height - 1);
+        const dx: i64 = @as(i64, px) - @as(i64, cx);
+        const dy: i64 = @as(i64, py) - @as(i64, cy);
+        const d2 = dx * dx + dy * dy;
+        if (d2 < best_dist) {
+            best_dist = d2;
+            best = o;
+        }
+    }
+    return best;
+}
+
 pub fn primarySeat(wm: *Wm) ?*Seat {
     return wm.seats.first();
 }
@@ -334,15 +353,29 @@ fn manageStart(wm: *Wm) void {
                     successor = cand;
                 }
             }
-            const old_area = o.usableArea();
-            var migrated_tags: u32 = 0;
             var wit = wm.windows.iterator(.forward);
             while (wit.next()) |w| {
+                // River implicitly exits fullscreen when its target output is removed.
+                if (w.fullscreen_output == o) {
+                    w.clearFullscreenSilently();
+                }
+                switch (w.fullscreen_request) {
+                    .enter => |req_out| if (req_out == o) {
+                        w.fullscreen_request = .none;
+                    },
+                    else => {},
+                }
                 if (w.output == o) {
-                    migrated_tags |= w.tags;
+                    if (w.former_output == null) {
+                        if (o.name) |n| w.setFormerOutput(n);
+                    }
                     if (successor) |succ| {
-                        w.migrateFloatingGeometry(old_area, succ.usableArea());
-                        succ.attachWindow(w, .bottom, null);
+                        succ.showEvacuatedWindow(w, o.tags);
+                        w.moveToOutput(succ, .{
+                            .tag_policy = .keep,
+                            .attach_mode = .bottom,
+                            .clear_former = false,
+                        });
                     } else {
                         w.wm_stack_link.remove();
                         w.focus_stack_link.remove();
@@ -350,16 +383,7 @@ fn manageStart(wm: *Wm) void {
                     }
                 }
             }
-            if (successor) |succ| {
-                const merged = succ.tags | o.tags;
-                if (merged != succ.tags) {
-                    succ.previous_tags = succ.tags;
-                    succ.tags = merged;
-                }
-                succ.floating_hidden_tags &= ~migrated_tags;
-            } else {
-                wm.fallback_tags = o.tags;
-            }
+            if (successor == null) wm.fallback_tags = o.tags;
             o.destroy();
         }
     }
@@ -370,7 +394,58 @@ fn manageStart(wm: *Wm) void {
         }
     }
 
-    // 2. Attach newly created or unassigned windows to the focused output.
+    // 1.5. Re-clamp windows after output geometry changes and re-adopt evacuated windows on reconnect.
+    {
+        var oit = wm.outputs.iterator(.forward);
+        while (oit.next()) |o| {
+            if (o.geometry_changed) {
+                o.geometry_changed = false;
+                var wit = o.wm_stack.iterator(.forward);
+                while (wit.next()) |w| {
+                    if (!w.closed) w.clampFloatingToOutput();
+                }
+            }
+            if (o.name_changed) {
+                o.name_changed = false;
+                if (o.name) |oname| {
+                    const was_empty = (o.wm_stack.first() == null);
+                    var restored_tags: u32 = 0;
+                    var wit = wm.windows.iterator(.forward);
+                    while (wit.next()) |w| {
+                        if (w.closed) continue;
+                        if (w.former_output) |former| {
+                            if (mem.eql(u8, former, oname)) {
+                                if (w.output == o) {
+                                    w.setFormerOutput(null);
+                                    continue;
+                                }
+                                if (w.tags != Window.TAG_ALL) restored_tags |= w.tags;
+                                w.moveToOutput(o, .{
+                                    .tag_policy = .keep,
+                                    .attach_mode = .bottom,
+                                    .clear_former = true,
+                                });
+                            }
+                        }
+                    }
+                    if (was_empty and restored_tags != 0 and (restored_tags & o.tags) == 0) {
+                        const normal_tags = restored_tags & ~Window.TAG_SCRATCHPAD;
+                        const pick_from = if (normal_tags != 0) normal_tags else restored_tags;
+                        const lowest_bit: u32 = pick_from & (~pick_from +% 1);
+                        o.selectTags(lowest_bit);
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait until every returning output has reclaimed its windows.
+    {
+        var oit = wm.outputs.iterator(.forward);
+        while (oit.next()) |o| o.pruneEvacuatedTags();
+    }
+
+    // 2. Attach newly created or parked windows to the focused output.
     const primary = wm.primarySeat();
     const default_out: ?*Output = if (primary) |s|
         s.focused_output orelse wm.outputs.first()
@@ -383,10 +458,16 @@ fn manageStart(wm: *Wm) void {
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| {
             if (w.output == null) {
-                const masked = out.tags & wm.spawn_tagmask;
-                w.tags = if (masked != 0) masked else out.tags;
+                if (w.new) {
+                    const masked = out.tags & wm.spawn_tagmask;
+                    w.tags = if (masked != 0) masked else out.tags;
+                }
                 out.attachWindow(w, out.effectiveAttachMode(), focused_win);
-                if (w.new) newly_focused = w;
+                if (w.new) {
+                    newly_focused = w;
+                } else {
+                    w.clampFloatingToOutput();
+                }
             }
         }
     }
@@ -453,7 +534,7 @@ fn renderStart(wm: *Wm) void {
         var wit = wm.windows.iterator(.forward);
         while (wit.next()) |w| {
             if (w.floating) continue;
-            w.render(wm.isWindowFocused(w));
+            w.render(wm.isWindowFocused(w), false);
         }
     }
 
@@ -465,7 +546,7 @@ fn renderStart(wm: *Wm) void {
             var fit = o.focus_stack.iterator(.reverse);
             while (fit.next()) |w| {
                 if (!w.floating) continue;
-                w.render(wm.isWindowFocused(w));
+                w.render(wm.isWindowFocused(w), wm.isWindowDragged(w));
                 if (w.isVisible()) w.node.placeTop();
             }
         }
@@ -481,6 +562,17 @@ fn isWindowFocused(wm: *Wm, w: *Window) bool {
     var sit = wm.seats.iterator(.forward);
     while (sit.next()) |s| {
         if (s.focused == w) return true;
+    }
+    return false;
+}
+
+fn isWindowDragged(wm: *Wm, w: *Window) bool {
+    var sit = wm.seats.iterator(.forward);
+    while (sit.next()) |s| {
+        switch (s.op) {
+            .move => |m| if (m.window == w) return true,
+            else => {},
+        }
     }
     return false;
 }

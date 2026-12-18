@@ -33,9 +33,13 @@ y: i32 = 0,
 width: i32 = 0,
 height: i32 = 0,
 non_exclusive_area: ?Layout.Rect = null,
+geometry_changed: bool = false,
+name_changed: bool = false,
 
 tags: u32 = 1 << 0,
 previous_tags: u32 = 1 << 0,
+/// Extra tags shown temporarily while this output hosts evacuated windows.
+evacuated_tags: u32 = 0,
 /// Per-tag bitmask of collapsed WorkspaceFloating windows on this output.
 floating_hidden_tags: u32 = 0,
 attach_mode: ?AttachMode = null,
@@ -95,6 +99,86 @@ pub fn destroy(output: *Output) void {
     output.obj.destroy();
     output.link.remove();
     output.wm.gpa.destroy(output);
+}
+
+pub const TagState = struct {
+    occupied: u32 = 0,
+    urgent: u32 = 0,
+    pinned_count: usize = 0,
+};
+
+/// Native workspaces and IPC must agree on occupied and urgent tags.
+pub fn tagState(output: *Output) TagState {
+    var state: TagState = .{};
+    var it = output.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (w.closed) continue;
+        if (w.capture_sessions > 0) state.urgent |= w.tags;
+        if (w.tags == Window.TAG_ALL) {
+            state.pinned_count += 1;
+        } else {
+            state.occupied |= w.tags;
+        }
+    }
+    return state;
+}
+
+pub fn selectTags(output: *Output, mask: u32) void {
+    if (mask == 0) return;
+    // An explicit selection takes precedence over automatic hotplug recovery.
+    output.evacuated_tags = 0;
+    if (mask == output.tags) return;
+    output.previous_tags = output.tags;
+    output.tags = mask;
+}
+
+pub fn showEvacuatedWindow(output: *Output, window: *const Window, source_tags: u32) void {
+    if (window.tags == Window.TAG_ALL) return;
+    const mask = window.tags & source_tags;
+    if (window.former_output != null) {
+        output.evacuated_tags |= mask & ~output.tags;
+    } else {
+        // No connector name to match on reconnect. Keep these windows reachable.
+        output.evacuated_tags &= ~mask;
+    }
+    output.tags |= mask;
+}
+
+pub fn pruneEvacuatedTags(output: *Output) void {
+    if (output.evacuated_tags == 0) return;
+    var remaining: u32 = 0;
+    var it = output.wm_stack.iterator(.forward);
+    while (it.next()) |w| {
+        if (!w.closed and w.former_output != null and w.tags != Window.TAG_ALL) remaining |= w.tags;
+    }
+    output.tags &= ~(output.evacuated_tags & ~remaining);
+    output.evacuated_tags &= remaining;
+}
+
+test "evacuation only borrows visible tags until the last guest leaves" {
+    var out: Output = .{ .wm = undefined, .obj = undefined, .tags = 1, .previous_tags = 2 };
+    out.wm_stack.init();
+    var name = "HDMI-A-1".*;
+    var guest: Window = .{ .wm = undefined, .obj = undefined, .node = undefined, .id = 1, .tags = 12, .former_output = &name };
+    guest.wm_stack_link.init();
+    out.wm_stack.append(&guest);
+    out.showEvacuatedWindow(&guest, 8);
+    out.pruneEvacuatedTags();
+    try std.testing.expectEqual(9, out.tags);
+    try std.testing.expectEqual(2, out.previous_tags);
+    guest.wm_stack_link.remove();
+    out.pruneEvacuatedTags();
+    try std.testing.expectEqual(1, out.tags);
+    try std.testing.expectEqual(2, out.previous_tags);
+
+    out.showEvacuatedWindow(&guest, 8);
+    out.selectTags(8);
+    out.pruneEvacuatedTags();
+    try std.testing.expectEqual(8, out.tags);
+
+    guest.tags = Window.TAG_ALL;
+    out.showEvacuatedWindow(&guest, 2);
+    try std.testing.expectEqual(8, out.tags);
 }
 
 pub fn hiddenFloatingCount(output: *Output) usize {
@@ -178,12 +262,27 @@ pub fn attachWindow(output: *Output, window: *Window, mode: AttachMode, focused:
     output.focus_stack.prepend(window);
 }
 
-pub fn usableArea(output: *const Output) Layout.Rect {
-    return output.non_exclusive_area orelse .{
+pub fn bounds(output: *const Output) Layout.Rect {
+    return .{
         .x = output.x,
         .y = output.y,
         .width = output.width,
         .height = output.height,
+    };
+}
+
+pub fn usableArea(output: *const Output) Layout.Rect {
+    return output.non_exclusive_area orelse output.bounds();
+}
+
+/// Output-local usable area with origin at (0, 0).
+pub fn localUsableArea(output: *const Output) Layout.Rect {
+    const u = output.usableArea();
+    return .{
+        .x = 0,
+        .y = 0,
+        .width = u.width,
+        .height = u.height,
     };
 }
 
@@ -197,7 +296,6 @@ pub fn fullscreenWindow(output: *Output) ?*Window {
 
 pub fn arrange(output: *Output) void {
     output.pruneFloatingHiddenTags();
-    if (output.fullscreenWindow() != null) return;
 
     var tiled: std.ArrayList(*Window) = .empty;
     defer tiled.deinit(output.wm.gpa);
@@ -213,7 +311,7 @@ pub fn arrange(output: *Output) void {
     const rects = output.wm.gpa.alloc(Layout.Rect, tiled.items.len) catch return;
     defer output.wm.gpa.free(rects);
 
-    const usable = output.usableArea();
+    const usable = output.localUsableArea();
     const script = output.layout_script orelse output.wm.default_layout_script;
     if (script) |script_path| {
         const gen = output.wm.layout_generation;
@@ -274,12 +372,18 @@ fn listener(_: *river.OutputV1, event: river.OutputV1.Event, output: *Output) vo
     switch (event) {
         .removed => output.removed = true,
         .position => |ev| {
-            output.x = ev.x;
-            output.y = ev.y;
+            if (output.x != ev.x or output.y != ev.y) {
+                output.x = ev.x;
+                output.y = ev.y;
+                output.geometry_changed = true;
+            }
         },
         .dimensions => |ev| {
-            output.width = ev.width;
-            output.height = ev.height;
+            if (output.width != ev.width or output.height != ev.height) {
+                output.width = ev.width;
+                output.height = ev.height;
+                output.geometry_changed = true;
+            }
         },
         .wl_output => |ev| {
             if (output.wm.registry) |reg| {
@@ -295,8 +399,14 @@ fn listener(_: *river.OutputV1, event: river.OutputV1.Event, output: *Output) vo
 fn wlOutputListener(_: *wl.Output, event: wl.Output.Event, output: *Output) void {
     switch (event) {
         .name => |ev| {
-            if (output.name) |old| output.wm.gpa.free(old);
-            output.name = output.wm.gpa.dupe(u8, mem.span(ev.name)) catch null;
+            const new_name = mem.span(ev.name);
+            if (output.name) |old| {
+                if (mem.eql(u8, old, new_name)) return;
+                output.wm.gpa.free(old);
+            }
+            output.name = output.wm.gpa.dupe(u8, new_name) catch null;
+            output.name_changed = true;
+            output.wm.markDirty();
         },
         else => {},
     }
@@ -305,12 +415,16 @@ fn wlOutputListener(_: *wl.Output, event: wl.Output.Event, output: *Output) void
 fn layerShellListener(_: *river.LayerShellOutputV1, event: river.LayerShellOutputV1.Event, output: *Output) void {
     switch (event) {
         .non_exclusive_area => |ev| {
-            output.non_exclusive_area = .{
+            const next: Layout.Rect = .{
                 .x = ev.x,
                 .y = ev.y,
                 .width = ev.width,
                 .height = ev.height,
             };
+            if (output.non_exclusive_area == null or !output.non_exclusive_area.?.eql(next)) {
+                output.non_exclusive_area = next;
+                output.geometry_changed = true;
+            }
         },
     }
 }

@@ -17,6 +17,7 @@ const Wm = @import("Wm.zig");
 pub const Error = error{
     NoCommand,
     UnknownCommand,
+    UnknownOutput,
     NotEnoughArguments,
     TooManyArguments,
     UnknownOption,
@@ -29,7 +30,31 @@ pub const Error = error{
     OutOfMemory,
 };
 
-const Handler = *const fn (*Wm, ?*Seat, []const []const u8, *?[]u8) Error!void;
+pub const Context = struct {
+    wm: *Wm,
+    seat: ?*Seat,
+    output_override: ?*Output = null,
+    output_name: ?[]const u8 = null,
+
+    pub fn targetOutput(self: Context) ?*Output {
+        if (self.output_override) |o| return o;
+        if (self.seat) |s| {
+            if (s.focused_output) |o| return o;
+        }
+        return self.wm.outputs.first();
+    }
+
+    /// A scoped command on another output uses that output's own focus history.
+    fn targetWindow(self: Context) ?*Window {
+        const seat = self.seat orelse return null;
+        const out = self.output_override orelse return seat.focused;
+        if (out != seat.focused_output) return out.topVisibleWindow();
+        const focused = seat.focused orelse return null;
+        return if (focused.output == out) focused else null;
+    }
+};
+
+const Handler = *const fn (Context, []const []const u8, *?[]u8) Error!void;
 
 const command_table = std.StaticStringMap(Handler).initComptime(.{
     // Window actions
@@ -97,15 +122,39 @@ const command_table = std.StaticStringMap(Handler).initComptime(.{
 });
 
 pub fn run(wm: *Wm, seat: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
-    if (args.len == 0) return Error.NoCommand;
-    const handler = command_table.get(args[0]) orelse return Error.UnknownCommand;
-    try handler(wm, seat, args, out);
+    var idx: usize = 0;
+    var output_name: ?[]const u8 = null;
+    if (idx < args.len and (mem.eql(u8, args[idx], "--output") or mem.eql(u8, args[idx], "-o"))) {
+        if (idx + 1 >= args.len) return Error.NotEnoughArguments;
+        output_name = args[idx + 1];
+        idx += 2;
+    }
+    if (idx >= args.len) return Error.NoCommand;
+    const cmd_args = args[idx..];
+    const handler = command_table.get(cmd_args[0]) orelse return Error.UnknownCommand;
+
+    var output_override: ?*Output = null;
+    if (output_name) |name| {
+        output_override = wm.findOutputByName(name);
+        if (output_override == null and !mem.eql(u8, cmd_args[0], "status")) {
+            return Error.UnknownOutput;
+        }
+    }
+
+    const ctx: Context = .{
+        .wm = wm,
+        .seat = seat,
+        .output_override = output_override,
+        .output_name = output_name,
+    };
+    try handler(ctx, cmd_args, out);
 }
 
 pub fn errToMsg(err: Error) []const u8 {
     return switch (err) {
         Error.NoCommand => "no command given",
         Error.UnknownCommand => "unknown command",
+        Error.UnknownOutput => "unknown output",
         Error.NotEnoughArguments => "not enough arguments",
         Error.TooManyArguments => "too many arguments",
         Error.UnknownOption => "unknown option",
@@ -209,29 +258,20 @@ fn parseAttachMode(args: []const []const u8) Error!Output.AttachMode {
     return Error.InvalidValue;
 }
 
-fn targetOutput(wm: *Wm, seat: ?*Seat) ?*Output {
-    if (seat) |s| {
-        if (s.focused_output) |o| return o;
-    }
-    return wm.outputs.first();
-}
-
 // ============================================================================
 // Window commands
 // ============================================================================
 
-fn cmdClose(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdClose(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    const s = seat orelse return;
-    if (s.focused) |w| w.pending_close = true;
+    if (ctx.targetWindow()) |w| w.pending_close = true;
 }
 
-fn cmdZoom(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdZoom(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    const s = seat orelse return;
-    const out = s.focused_output orelse return;
-    const focused = s.focused orelse return;
-    if (focused.output != out) return;
+    const s = ctx.seat orelse return;
+    const out = ctx.targetOutput() orelse return;
+    const focused = ctx.targetWindow() orelse return;
 
     var first_visible: ?*Window = null;
     var second_visible: ?*Window = null;
@@ -249,18 +289,17 @@ fn cmdZoom(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void
     const target = if (first_visible == focused) (second_visible orelse return) else focused;
     target.wm_stack_link.remove();
     out.wm_stack.prepend(target);
-    s.focusWindow(target, false);
+    if (s.focused_output == out) s.focusWindow(target, false);
 }
 
-fn cmdToggleFloat(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdToggleFloat(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    const s = seat orelse return;
-    if (s.focused) |w| w.setFloating(!w.floating);
+    if (ctx.targetWindow()) |w| w.setFloating(!w.floating);
 }
 
-fn cmdToggleFloatingViews(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdToggleFloatingViews(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    const out = targetOutput(wm, seat) orelse return;
+    const out = ctx.targetOutput() orelse return;
 
     var has_visible_floating = false;
     var has_hidden_floating = false;
@@ -277,7 +316,7 @@ fn cmdToggleFloatingViews(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?
 
     if (has_visible_floating) {
         out.floating_hidden_tags |= out.tags;
-        if (seat) |s| {
+        if (ctx.seat) |s| {
             // Transfer focus to a visible tiled window if focused was collapsed.
             if (s.focused) |f| {
                 if (!f.isVisible()) s.focusWindow(null, false);
@@ -285,23 +324,24 @@ fn cmdToggleFloatingViews(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?
         }
     } else if (has_hidden_floating) {
         out.floating_hidden_tags &= ~out.tags;
-        // Focus topmost restored workspace floating window.
-        if (seat) |s| {
-            var fit = out.focus_stack.iterator(.forward);
-            while (fit.next()) |w| {
-                if (w.isCollapsible() and w.isVisible()) {
-                    s.focusWindow(w, false);
-                    break;
+        // Focus topmost restored workspace floating window if this output is focused.
+        if (ctx.seat) |s| {
+            if (s.focused_output == out) {
+                var fit = out.focus_stack.iterator(.forward);
+                while (fit.next()) |w| {
+                    if (w.isCollapsible() and w.isVisible()) {
+                        s.focusWindow(w, false);
+                        break;
+                    }
                 }
             }
         }
     }
 }
 
-fn cmdToggleFullscreen(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdToggleFullscreen(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    const s = seat orelse return;
-    if (s.focused) |w| w.setFullscreen(!w.fullscreen, w.output);
+    if (ctx.targetWindow()) |w| w.setFullscreen(!w.fullscreen, w.output);
 }
 
 const NavDir = enum { next, previous, left, right, up, down };
@@ -338,14 +378,14 @@ fn findNeighborWindow(wm: *Wm, out: *Output, cur: *Window, dir: NavDir, skip_flo
             return visible.items[next_idx];
         },
         .left, .right, .up, .down => {
-            const cb = cur.currentBox();
+            const cb = cur.localBox();
             const cx = cb.x + @divTrunc(cb.width, 2);
             const cy = cb.y + @divTrunc(cb.height, 2);
             var best: ?*Window = null;
             var best_dist: i64 = math.maxInt(i64);
             for (visible.items) |cand| {
                 if (cand == cur) continue;
-                const b = cand.currentBox();
+                const b = cand.localBox();
                 const bx = b.x + @divTrunc(b.width, 2);
                 const by = b.y + @divTrunc(b.height, 2);
                 const dx: i64 = bx - cx;
@@ -379,7 +419,7 @@ fn findNeighborWindow(wm: *Wm, out: *Output, cur: *Window, dir: NavDir, skip_flo
     }
 }
 
-fn cmdFocusView(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdFocusView(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     var skip_floating = false;
     var idx: usize = 1;
     if (idx < args.len and mem.eql(u8, args[idx], "-skip-floating")) {
@@ -390,23 +430,24 @@ fn cmdFocusView(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
     if (idx + 1 < args.len) return Error.TooManyArguments;
 
     const dir = try parseNavDir(args[idx]);
-    const s = seat orelse return;
-    const out = s.focused_output orelse return;
-    const cur = s.focused orelse {
+    const s = ctx.seat orelse return;
+    const out = ctx.targetOutput() orelse return;
+    const cur = ctx.targetWindow() orelse {
+        s.focusOutput(out, false);
         s.focusWindow(out.topVisibleWindow(), false);
         return;
     };
-    if (findNeighborWindow(wm, out, cur, dir, skip_floating)) |target| {
+    if (findNeighborWindow(ctx.wm, out, cur, dir, skip_floating)) |target| {
         s.focusWindow(target, false);
     }
 }
 
-fn cmdListWindows(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
+fn cmdListWindows(ctx: Context, args: []const []const u8, out: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    out.* = try Status.formatWindowList(wm.gpa, wm);
+    out.* = try Status.formatWindowList(ctx.wm.gpa, ctx.wm, ctx.output_override);
 }
 
-fn cmdFocusWindow(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdFocusWindow(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
 
@@ -414,7 +455,7 @@ fn cmdFocusWindow(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Er
     const parsed_id = fmt.parseInt(u32, query, 10) catch null;
 
     var found: ?*Window = null;
-    var wit = wm.windows.iterator(.forward);
+    var wit = ctx.wm.windows.iterator(.forward);
     while (wit.next()) |w| {
         if (w.closed) continue;
         if (w.identifier) |ident| {
@@ -432,6 +473,7 @@ fn cmdFocusWindow(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Er
     }
 
     const target = found orelse return Error.InvalidValue;
+    if (ctx.output_override != null and target.output != ctx.output_override) return Error.InvalidValue;
     if (target.output) |out| {
         // Ensure target window's tag is visible on its output.
         if ((target.tags & out.tags) == 0 and target.tags != 0) {
@@ -439,17 +481,18 @@ fn cmdFocusWindow(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Er
                 out.tags |= Window.TAG_SCRATCHPAD;
             } else {
                 const lowest_bit: u32 = target.tags & (~target.tags +% 1);
-                if (lowest_bit != 0) {
-                    out.previous_tags = out.tags;
-                    out.tags = lowest_bit;
-                }
+                out.selectTags(lowest_bit);
             }
         }
         if (target.isCollapsible()) {
             out.floating_hidden_tags &= ~target.tags;
         }
+        if (out.fullscreenWindow()) |fs| {
+            if (fs != target) fs.setFullscreen(false, null);
+        }
+        target.clampFloatingVisible();
     }
-    if (seat) |s| s.focusWindow(target, false);
+    if (ctx.seat) |s| s.focusWindow(target, false);
 }
 
 fn swapWmStackLinks(a: *Window, b: *Window) void {
@@ -457,27 +500,25 @@ fn swapWmStackLinks(a: *Window, b: *Window) void {
     a.wm_stack_link.swapWith(&b.wm_stack_link);
 }
 
-fn cmdSwap(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSwap(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
 
     const dir = try parseNavDir(args[1]);
-    const s = seat orelse return;
-    const out = s.focused_output orelse return;
-    const cur = s.focused orelse return;
+    const out = ctx.targetOutput() orelse return;
+    const cur = ctx.targetWindow() orelse return;
     if (cur.floating) return;
-    if (findNeighborWindow(wm, out, cur, dir, true)) |target| {
+    if (findNeighborWindow(ctx.wm, out, cur, dir, true)) |target| {
         swapWmStackLinks(cur, target);
     }
 }
 
-fn cmdMove(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdMove(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 3) return Error.NotEnoughArguments;
     if (args.len > 3) return Error.TooManyArguments;
 
     const delta = fmt.parseInt(i32, args[2], 10) catch return Error.InvalidValue;
-    const s = seat orelse return;
-    const w = s.focused orelse return;
+    const w = ctx.targetWindow() orelse return;
 
     if (mem.eql(u8, args[1], "left")) {
         w.moveFloating(-delta, 0);
@@ -492,13 +533,12 @@ fn cmdMove(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void
     }
 }
 
-fn cmdResize(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdResize(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 3) return Error.NotEnoughArguments;
     if (args.len > 3) return Error.TooManyArguments;
 
     const delta = fmt.parseInt(i32, args[2], 10) catch return Error.InvalidValue;
-    const s = seat orelse return;
-    const w = s.focused orelse return;
+    const w = ctx.targetWindow() orelse return;
 
     const horiz = if (mem.eql(u8, args[1], "horizontal"))
         true
@@ -515,21 +555,20 @@ fn cmdResize(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!v
         const step = @as(f64, @floatFromInt(delta)) / span;
         if (horiz) {
             out.layout_cfg.main_ratio = math.clamp(out.layout_cfg.main_ratio + step, 0.1, 0.9);
-            wm.default_layout_cfg.main_ratio = out.layout_cfg.main_ratio;
+            if (ctx.output_override == null) ctx.wm.default_layout_cfg.main_ratio = out.layout_cfg.main_ratio;
         } else {
             out.layout_cfg.stack_ratio = math.clamp(out.layout_cfg.stack_ratio + step, 0.1, 0.9);
-            wm.default_layout_cfg.stack_ratio = out.layout_cfg.stack_ratio;
+            if (ctx.output_override == null) ctx.wm.default_layout_cfg.stack_ratio = out.layout_cfg.stack_ratio;
         }
-        wm.layout_generation += 1;
+        ctx.wm.layout_generation += 1;
     }
 }
 
-fn cmdSnap(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSnap(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
 
-    const s = seat orelse return;
-    const w = s.focused orelse return;
+    const w = ctx.targetWindow() orelse return;
     if (mem.eql(u8, args[1], "left")) {
         w.snap(.left);
     } else if (mem.eql(u8, args[1], "right")) {
@@ -543,89 +582,77 @@ fn cmdSnap(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void
     }
 }
 
-fn cmdDefaultAttachMode(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
-    wm.default_attach_mode = try parseAttachMode(args[1..]);
+fn cmdDefaultAttachMode(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    ctx.wm.default_attach_mode = try parseAttachMode(args[1..]);
 }
 
-fn cmdOutputAttachMode(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdOutputAttachMode(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     const mode = try parseAttachMode(args[1..]);
-    if (targetOutput(wm, seat)) |out| out.attach_mode = mode;
+    if (ctx.targetOutput()) |out| out.attach_mode = mode;
 }
 
 // ============================================================================
 // Tag commands
 // ============================================================================
 
-fn cmdSetFocusedTags(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSetFocusedTags(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const mask = fmt.parseInt(u32, args[1], 0) catch return Error.InvalidValue;
     if (mask == 0) return Error.InvalidValue;
-    if (targetOutput(wm, seat)) |out| {
-        if (out.tags != mask) {
-            out.previous_tags = out.tags;
-            out.tags = mask;
-        }
+    if (ctx.targetOutput()) |out| {
+        out.selectTags(mask);
     } else {
-        wm.fallback_tags = mask;
+        ctx.wm.fallback_tags = mask;
     }
 }
 
-fn cmdToggleFocusedTags(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdToggleFocusedTags(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const mask = fmt.parseInt(u32, args[1], 0) catch return Error.InvalidValue;
-    if (targetOutput(wm, seat)) |out| {
-        const next = out.tags ^ mask;
-        if (next != 0) {
-            out.previous_tags = out.tags;
-            out.tags = next;
-        }
+    if (ctx.targetOutput()) |out| {
+        out.selectTags(out.tags ^ mask);
     }
 }
 
-fn cmdSetViewTags(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSetViewTags(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const mask = fmt.parseInt(u32, args[1], 0) catch return Error.InvalidValue;
     if (mask == 0) return Error.InvalidValue;
-    const s = seat orelse return;
-    if (s.focused) |w| w.tags = mask;
+    if (ctx.targetWindow()) |w| w.tags = mask;
 }
 
-fn cmdToggleViewTags(_: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdToggleViewTags(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const mask = fmt.parseInt(u32, args[1], 0) catch return Error.InvalidValue;
-    const s = seat orelse return;
-    if (s.focused) |w| {
+    if (ctx.targetWindow()) |w| {
         const next = w.tags ^ mask;
         if (next != 0) w.tags = next;
     }
 }
 
-fn cmdFocusPreviousTags(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdFocusPreviousTags(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    if (targetOutput(wm, seat)) |out| {
-        const tmp = out.tags;
-        out.tags = out.previous_tags;
-        out.previous_tags = tmp;
+    if (ctx.targetOutput()) |out| {
+        out.selectTags(out.previous_tags);
     }
 }
 
-fn cmdSendToPreviousTags(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSendToPreviousTags(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len > 1) return Error.TooManyArguments;
-    const s = seat orelse return;
-    const out = targetOutput(wm, seat) orelse return;
-    if (s.focused) |w| {
+    const out = ctx.targetOutput() orelse return;
+    if (ctx.targetWindow()) |w| {
         if (out.previous_tags != 0) w.tags = out.previous_tags;
     }
 }
 
-fn cmdSpawnTagmask(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSpawnTagmask(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
-    wm.spawn_tagmask = fmt.parseInt(u32, args[1], 0) catch return Error.InvalidValue;
+    ctx.wm.spawn_tagmask = fmt.parseInt(u32, args[1], 0) catch return Error.InvalidValue;
 }
 
 // ============================================================================
@@ -635,7 +662,10 @@ fn cmdSpawnTagmask(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
 fn findOutputTarget(wm: *Wm, cur: *Output, indicator: []const u8) Error!?*Output {
     if (wm.findOutputByName(indicator)) |o| return o;
 
-    const dir = parseNavDir(indicator) catch return Error.InvalidDirection;
+    const is_next = mem.eql(u8, indicator, "next");
+    const is_prev = mem.eql(u8, indicator, "previous") or mem.eql(u8, indicator, "prev");
+    if (!is_next and !is_prev) return Error.InvalidDirection;
+
     var list: std.ArrayList(*Output) = .empty;
     defer list.deinit(wm.gpa);
     var it = wm.outputs.iterator(.forward);
@@ -644,73 +674,69 @@ fn findOutputTarget(wm: *Wm, cur: *Output, indicator: []const u8) Error!?*Output
     }
     if (list.items.len <= 1) return null;
 
-    switch (dir) {
-        .next, .previous => {
-            const idx = mem.indexOfScalar(*Output, list.items, cur) orelse return list.items[0];
-            const next_idx = if (dir == .next)
-                (idx + 1) % list.items.len
-            else
-                (idx + list.items.len - 1) % list.items.len;
-            return list.items[next_idx];
-        },
-        .left, .right, .up, .down => {
-            const cx = cur.x + @divTrunc(cur.width, 2);
-            const cy = cur.y + @divTrunc(cur.height, 2);
-            var best: ?*Output = null;
-            var best_dist: i64 = math.maxInt(i64);
-            for (list.items) |o| {
-                if (o == cur) continue;
-                const dx: i64 = (o.x + @divTrunc(o.width, 2)) - cx;
-                const dy: i64 = (o.y + @divTrunc(o.height, 2)) - cy;
-                const ok = switch (dir) {
-                    .left => dx < 0,
-                    .right => dx > 0,
-                    .up => dy < 0,
-                    .down => dy > 0,
-                    else => unreachable,
-                };
-                if (!ok) continue;
-                const d = dx * dx + dy * dy;
-                if (d < best_dist) {
-                    best_dist = d;
-                    best = o;
-                }
-            }
-            return best;
-        },
-    }
+    const idx = mem.indexOfScalar(*Output, list.items, cur) orelse return list.items[0];
+    const next_idx = if (is_next)
+        (idx + 1) % list.items.len
+    else
+        (idx + list.items.len - 1) % list.items.len;
+    return list.items[next_idx];
 }
 
-fn cmdFocusOutput(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdFocusOutput(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
-    const s = seat orelse return;
-    const cur = s.focused_output orelse wm.outputs.first() orelse return;
-    if (try findOutputTarget(wm, cur, args[1])) |dest| {
+    const s = ctx.seat orelse return;
+    const cur = ctx.targetOutput() orelse return;
+    if (try findOutputTarget(ctx.wm, cur, args[1])) |dest| {
         s.focusOutput(dest, false);
         s.focusWindow(null, false);
     }
 }
 
-fn cmdSendToOutput(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
-    var current_tags = false;
+fn cmdSendToOutput(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    var follow = true;
+    var keep_tags = false;
     var idx: usize = 1;
-    if (idx < args.len and mem.eql(u8, args[idx], "-current-tags")) {
-        current_tags = true;
-        idx += 1;
+    while (idx < args.len and mem.startsWith(u8, args[idx], "-")) {
+        if (mem.eql(u8, args[idx], "-no-follow") or mem.eql(u8, args[idx], "--no-follow")) {
+            follow = false;
+            idx += 1;
+        } else if (mem.eql(u8, args[idx], "-keep-tags") or mem.eql(u8, args[idx], "--keep-tags")) {
+            keep_tags = true;
+            idx += 1;
+        } else {
+            return Error.UnknownOption;
+        }
     }
     if (idx >= args.len) return Error.NotEnoughArguments;
     if (idx + 1 < args.len) return Error.TooManyArguments;
 
-    const s = seat orelse return;
-    const w = s.focused orelse return;
-    const cur = w.output orelse s.focused_output orelse return;
-    if (try findOutputTarget(wm, cur, args[idx])) |dest| {
+    const target = args[idx];
+    const is_valid_target = mem.eql(u8, target, "next") or
+        mem.eql(u8, target, "previous") or
+        mem.eql(u8, target, "prev") or
+        (ctx.wm.findOutputByName(target) != null);
+    if (!is_valid_target) return Error.InvalidDirection;
+
+    const s = ctx.seat orelse return;
+    const w = ctx.targetWindow() orelse return;
+    const cur = w.output orelse return;
+    if (try findOutputTarget(ctx.wm, cur, target)) |dest| {
         if (dest == cur) return;
-        w.migrateFloatingGeometry(cur.usableArea(), dest.usableArea());
-        if (current_tags) w.tags = dest.tags;
-        dest.attachWindow(w, dest.effectiveAttachMode(), null);
-        s.focusWindow(null, false);
+        w.moveToOutput(dest, .{
+            .tag_policy = if (keep_tags) .keep else .adopt_dest,
+            .clear_former = true,
+        });
+        if (follow) {
+            if (w.isVisible()) {
+                s.focusWindow(w, false);
+            } else {
+                s.focusOutput(dest, false);
+                s.focusWindow(null, false);
+            }
+        } else {
+            s.focusWindow(null, false);
+        }
     }
 }
 
@@ -718,7 +744,7 @@ fn cmdSendToOutput(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) E
 // Layout commands
 // ============================================================================
 
-fn cmdMainLocation(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdMainLocation(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const loc: Layout.MainLocation = if (mem.eql(u8, args[1], "left"))
@@ -732,12 +758,12 @@ fn cmdMainLocation(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) E
     else
         return Error.InvalidValue;
 
-    wm.default_layout_cfg.main_location = loc;
-    if (targetOutput(wm, seat)) |out| out.layout_cfg.main_location = loc;
-    wm.layout_generation += 1;
+    if (ctx.output_override == null) ctx.wm.default_layout_cfg.main_location = loc;
+    if (ctx.targetOutput()) |out| out.layout_cfg.main_location = loc;
+    ctx.wm.layout_generation += 1;
 }
 
-fn cmdMainCount(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdMainCount(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const raw = args[1];
@@ -752,16 +778,16 @@ fn cmdMainCount(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
         }
     }.update;
 
-    if (targetOutput(wm, seat)) |out| {
+    if (ctx.targetOutput()) |out| {
         apply(&out.layout_cfg.main_count, delta, is_rel);
-        wm.default_layout_cfg.main_count = out.layout_cfg.main_count;
+        if (ctx.output_override == null) ctx.wm.default_layout_cfg.main_count = out.layout_cfg.main_count;
     } else {
-        apply(&wm.default_layout_cfg.main_count, delta, is_rel);
+        apply(&ctx.wm.default_layout_cfg.main_count, delta, is_rel);
     }
-    wm.layout_generation += 1;
+    ctx.wm.layout_generation += 1;
 }
 
-fn cmdMainRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdMainRatio(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const raw = args[1];
@@ -770,18 +796,18 @@ fn cmdMainRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
     if (!math.isFinite(val)) return Error.InvalidValue;
     const is_rel = (raw[0] == '+' or raw[0] == '-');
 
-    if (targetOutput(wm, seat)) |out| {
+    if (ctx.targetOutput()) |out| {
         const next = if (is_rel) out.layout_cfg.main_ratio + val else val;
         out.layout_cfg.main_ratio = math.clamp(next, 0.1, 0.9);
-        wm.default_layout_cfg.main_ratio = out.layout_cfg.main_ratio;
+        if (ctx.output_override == null) ctx.wm.default_layout_cfg.main_ratio = out.layout_cfg.main_ratio;
     } else {
-        const next = if (is_rel) wm.default_layout_cfg.main_ratio + val else val;
-        wm.default_layout_cfg.main_ratio = math.clamp(next, 0.1, 0.9);
+        const next = if (is_rel) ctx.wm.default_layout_cfg.main_ratio + val else val;
+        ctx.wm.default_layout_cfg.main_ratio = math.clamp(next, 0.1, 0.9);
     }
-    wm.layout_generation += 1;
+    ctx.wm.layout_generation += 1;
 }
 
-fn cmdStackRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdStackRatio(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const raw = args[1];
@@ -790,42 +816,51 @@ fn cmdStackRatio(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Err
     if (!math.isFinite(val)) return Error.InvalidValue;
     const is_rel = (raw[0] == '+' or raw[0] == '-');
 
-    if (targetOutput(wm, seat)) |out| {
+    if (ctx.targetOutput()) |out| {
         const next = if (is_rel) out.layout_cfg.stack_ratio + val else val;
         out.layout_cfg.stack_ratio = math.clamp(next, 0.1, 0.9);
-        wm.default_layout_cfg.stack_ratio = out.layout_cfg.stack_ratio;
+        if (ctx.output_override == null) ctx.wm.default_layout_cfg.stack_ratio = out.layout_cfg.stack_ratio;
     } else {
-        const next = if (is_rel) wm.default_layout_cfg.stack_ratio + val else val;
-        wm.default_layout_cfg.stack_ratio = math.clamp(next, 0.1, 0.9);
+        const next = if (is_rel) ctx.wm.default_layout_cfg.stack_ratio + val else val;
+        ctx.wm.default_layout_cfg.stack_ratio = math.clamp(next, 0.1, 0.9);
     }
-    wm.layout_generation += 1;
+    ctx.wm.layout_generation += 1;
 }
 
-fn cmdViewPadding(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdViewPadding(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const v = fmt.parseInt(i32, args[1], 10) catch return Error.InvalidValue;
     if (v < 0) return Error.InvalidValue;
-    wm.default_layout_cfg.view_padding = v;
-    var it = wm.outputs.iterator(.forward);
-    while (it.next()) |o| o.layout_cfg.view_padding = v;
-    wm.layout_generation += 1;
+    if (ctx.output_override) |o| {
+        o.layout_cfg.view_padding = v;
+    } else {
+        ctx.wm.default_layout_cfg.view_padding = v;
+        var it = ctx.wm.outputs.iterator(.forward);
+        while (it.next()) |o| o.layout_cfg.view_padding = v;
+    }
+    ctx.wm.layout_generation += 1;
 }
 
-fn cmdOuterPadding(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdOuterPadding(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const v = fmt.parseInt(i32, args[1], 10) catch return Error.InvalidValue;
     if (v < 0) return Error.InvalidValue;
-    wm.default_layout_cfg.outer_padding = v;
-    var it = wm.outputs.iterator(.forward);
-    while (it.next()) |o| o.layout_cfg.outer_padding = v;
-    wm.layout_generation += 1;
+    if (ctx.output_override) |o| {
+        o.layout_cfg.outer_padding = v;
+    } else {
+        ctx.wm.default_layout_cfg.outer_padding = v;
+        var it = ctx.wm.outputs.iterator(.forward);
+        while (it.next()) |o| o.layout_cfg.outer_padding = v;
+    }
+    ctx.wm.layout_generation += 1;
 }
 
-fn cmdLayout(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdLayout(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
+    const wm = ctx.wm;
     if (wm.default_layout_script) |old| wm.gpa.free(old);
     if (mem.eql(u8, args[1], "builtin") or mem.eql(u8, args[1], "master-stack") or args[1].len == 0) {
         wm.default_layout_script = null;
@@ -835,10 +870,11 @@ fn cmdLayout(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void
     wm.layout_generation += 1;
 }
 
-fn cmdOutputLayout(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdOutputLayout(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
-    const out = targetOutput(wm, seat) orelse return;
+    const wm = ctx.wm;
+    const out = ctx.targetOutput() orelse return;
     if (out.layout_script) |old| wm.gpa.free(old);
     if (mem.eql(u8, args[1], "builtin") or mem.eql(u8, args[1], "default") or args[1].len == 0) {
         out.layout_script = null;
@@ -849,7 +885,8 @@ fn cmdOutputLayout(wm: *Wm, seat: ?*Seat, args: []const []const u8, _: *?[]u8) E
     wm.layout_generation += 1;
 }
 
-fn cmdLayoutSet(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdLayoutSet(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 3) return Error.NotEnoughArguments;
     if (args.len > 3) return Error.TooManyArguments;
     const key = args[1];
@@ -877,28 +914,28 @@ fn cmdLayoutSet(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!v
     wm.layout_generation += 1;
 }
 
-fn cmdLayoutTimeout(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdLayoutTimeout(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const ms = fmt.parseInt(i32, args[1], 10) catch return Error.InvalidValue;
     if (ms < 5 or ms > 5000) return Error.InvalidValue;
-    wm.layout_timeout_ms = ms;
+    ctx.wm.layout_timeout_ms = ms;
 }
 
 // ============================================================================
 // Modes & bindings commands
 // ============================================================================
 
-fn cmdDeclareMode(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdDeclareMode(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
-    try wm.declareMode(args[1]);
+    try ctx.wm.declareMode(args[1]);
 }
 
-fn cmdEnterMode(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdEnterMode(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
-    wm.enterMode(args[1]) catch |err| switch (err) {
+    ctx.wm.enterMode(args[1]) catch |err| switch (err) {
         error.InvalidValue => return Error.InvalidValue,
         error.OutOfMemory => return Error.OutOfMemory,
     };
@@ -918,7 +955,8 @@ fn dupeTokens(gpa: mem.Allocator, slice: []const []const u8) Error![][]u8 {
     return out;
 }
 
-fn cmdMap(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdMap(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     var idx: usize = 1;
     var release = false;
     var layout_override: ?u32 = null;
@@ -975,7 +1013,8 @@ fn cmdMap(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
     wm.bindings_generation += 1;
 }
 
-fn cmdUnmap(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdUnmap(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     var idx: usize = 1;
     var release = false;
     if (idx < args.len and mem.eql(u8, args[idx], "-release")) {
@@ -1000,7 +1039,8 @@ fn cmdUnmap(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void 
     }
 }
 
-fn cmdMapPointer(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdMapPointer(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 5) return Error.NotEnoughArguments;
     const mode = args[1];
     if (!wm.hasMode(mode)) return Error.InvalidValue;
@@ -1036,7 +1076,8 @@ fn cmdMapPointer(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!
     wm.bindings_generation += 1;
 }
 
-fn cmdUnmapPointer(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdUnmapPointer(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 4) return Error.NotEnoughArguments;
     if (args.len > 4) return Error.TooManyArguments;
     const mode = args[1];
@@ -1071,7 +1112,8 @@ fn parseRuleActionKind(name: []const u8) Error!Rule.ActionKind {
     return Error.InvalidValue;
 }
 
-fn cmdRuleAdd(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdRuleAdd(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     var idx: usize = 1;
     var app_id: ?[]const u8 = null;
     var title: ?[]const u8 = null;
@@ -1153,7 +1195,8 @@ fn optStrEql(a: ?[]const u8, b: ?[]const u8) bool {
     return mem.eql(u8, a.?, b.?);
 }
 
-fn cmdRuleDel(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdRuleDel(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     var idx: usize = 1;
     var app_id: ?[]const u8 = null;
     var title: ?[]const u8 = null;
@@ -1188,7 +1231,8 @@ fn cmdRuleDel(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!voi
     }
 }
 
-fn cmdListRules(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
+fn cmdListRules(ctx: Context, args: []const []const u8, out: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len > 2) return Error.TooManyArguments;
     const filter: ?Rule.ActionKind = if (args.len == 2) try parseRuleActionKind(args[1]) else null;
 
@@ -1216,7 +1260,8 @@ fn cmdListRules(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error
 // Appearance & policy commands
 // ============================================================================
 
-fn cmdBorderWidth(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdBorderWidth(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     const v = fmt.parseInt(i32, args[1], 10) catch return Error.InvalidValue;
@@ -1224,25 +1269,29 @@ fn cmdBorderWidth(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error
     wm.border_width = v;
 }
 
-fn cmdBorderColorFocused(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdBorderColorFocused(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     wm.border_focused = try parseRgba(args[1]);
 }
 
-fn cmdBorderColorUnfocused(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdBorderColorUnfocused(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     wm.border_unfocused = try parseRgba(args[1]);
 }
 
-fn cmdBorderColorUrgent(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdBorderColorUrgent(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     wm.border_urgent = try parseRgba(args[1]);
 }
 
-fn cmdFocusFollowsCursor(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdFocusFollowsCursor(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     if (mem.eql(u8, args[1], "disabled")) {
@@ -1256,7 +1305,8 @@ fn cmdFocusFollowsCursor(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8
     }
 }
 
-fn cmdSetCursorWarp(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSetCursorWarp(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 2) return Error.TooManyArguments;
     if (mem.eql(u8, args[1], "disabled")) {
@@ -1270,7 +1320,8 @@ fn cmdSetCursorWarp(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Err
     }
 }
 
-fn cmdXcursorTheme(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdXcursorTheme(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     if (args.len > 3) return Error.TooManyArguments;
     const size: u32 = if (args.len == 3)
@@ -1288,7 +1339,8 @@ fn cmdXcursorTheme(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Erro
 // System commands
 // ============================================================================
 
-fn cmdSpawn(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdSpawn(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len < 2) return Error.NotEnoughArguments;
     // river-classic convention: single argument runs via `sh -c`, multiple args exec directly.
     if (args.len == 2) {
@@ -1302,26 +1354,43 @@ fn cmdSpawn(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void 
     }
 }
 
-fn cmdReload(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdReload(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len > 1) return Error.TooManyArguments;
     wm.clearConfigurableState();
     wm.enterMode("normal") catch {};
     wm.spawnInit(true);
 }
 
-fn cmdExit(wm: *Wm, _: ?*Seat, args: []const []const u8, _: *?[]u8) Error!void {
+fn cmdExit(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len > 1) return Error.TooManyArguments;
     wm.pending_exit_session = true;
 }
 
-fn cmdPing(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
+fn cmdPing(ctx: Context, args: []const []const u8, out: *?[]u8) Error!void {
+    const wm = ctx.wm;
     if (args.len > 1) return Error.TooManyArguments;
     out.* = try wm.gpa.dupe(u8, "pong");
 }
 
-fn cmdStatus(wm: *Wm, _: ?*Seat, args: []const []const u8, out: *?[]u8) Error!void {
-    if (args.len > 1) return Error.TooManyArguments;
-    out.* = try Status.formatSnapshot(wm.gpa, wm);
+fn cmdStatus(ctx: Context, args: []const []const u8, out: *?[]u8) Error!void {
+    const wm = ctx.wm;
+    var output_name = ctx.output_name;
+    var idx: usize = 1;
+    while (idx < args.len) {
+        if (mem.eql(u8, args[idx], "--output") or mem.eql(u8, args[idx], "-o")) {
+            if (idx + 1 >= args.len) return Error.NotEnoughArguments;
+            output_name = args[idx + 1];
+            idx += 2;
+        } else {
+            return Error.UnknownOption;
+        }
+    }
+    out.* = if (output_name) |name|
+        try Status.formatOutputSnapshot(wm.gpa, wm, name)
+    else
+        try Status.formatSnapshot(wm.gpa, wm);
 }
 
 // ============================================================================
@@ -1346,4 +1415,163 @@ test "parseModifiers" {
     const none = try parseModifiers("None");
     try std.testing.expect(!none.mod4 and !none.shift);
     try std.testing.expectError(Error.InvalidModifiers, parseModifiers("Bogus"));
+}
+
+test "multi-output send-to-output round-trip, independent --output scoping, and Status JSON" {
+    const gpa = std.testing.allocator;
+
+    var wm: Wm = .{
+        .gpa = gpa,
+        .io = undefined,
+        .environ = undefined,
+        .obj = undefined,
+        .wm_version = 7,
+        .xkb_bindings = undefined,
+        .layer_shell = null,
+        .workspace_manager = null,
+        .broadcaster = Status.Broadcaster.init(gpa),
+    };
+    wm.outputs.init();
+    wm.windows.init();
+    wm.seats.init();
+    wm.active_mode = try gpa.dupe(u8, "normal");
+    defer gpa.free(wm.active_mode);
+
+    var lvds: Output = .{
+        .wm = &wm,
+        .obj = undefined,
+        .name = try gpa.dupe(u8, "LVDS-1"),
+        .x = 0,
+        .y = 0,
+        .width = 1366,
+        .height = 768,
+        .non_exclusive_area = .{ .x = 0, .y = 26, .width = 1366, .height = 742 },
+        .tags = 1 << 3, // tag 4
+    };
+    defer gpa.free(lvds.name.?);
+    lvds.link.init();
+    lvds.wm_stack.init();
+    lvds.focus_stack.init();
+    wm.outputs.append(&lvds);
+
+    var hdmi: Output = .{
+        .wm = &wm,
+        .obj = undefined,
+        .name = try gpa.dupe(u8, "HDMI-A-1"),
+        .x = 1366,
+        .y = 0,
+        .width = 1920,
+        .height = 1080,
+        .non_exclusive_area = .{ .x = 1366, .y = 26, .width = 1920, .height = 1054 },
+        .tags = 1 << 0, // tag 1
+        .floating_hidden_tags = 1 << 0,
+    };
+    defer gpa.free(hdmi.name.?);
+    hdmi.link.init();
+    hdmi.wm_stack.init();
+    hdmi.focus_stack.init();
+    wm.outputs.append(&hdmi);
+
+    var seat: Seat = .{
+        .wm = &wm,
+        .obj = undefined,
+        .focused_output = &lvds,
+    };
+    seat.link.init();
+    seat.key_bindings.init();
+    seat.ptr_bindings.init();
+    wm.seats.append(&seat);
+
+    var win: Window = .{
+        .wm = &wm,
+        .id = 1,
+        .obj = undefined,
+        .node = undefined,
+        .tags = 1 << 3,
+        .floating = true,
+        .float_geo = .{ .x = 1500, .y = 900, .width = 800, .height = 600 },
+        .x = 1500,
+        .y = 900,
+        .width = 800,
+        .height = 600,
+        .position_initialized = true,
+    };
+    win.link.init();
+    win.wm_stack_link.init();
+    win.focus_stack_link.init();
+    wm.windows.append(&win);
+    lvds.attachWindow(&win, .bottom, null);
+    seat.focusWindow(&win, false);
+
+    // 1. Send from LVDS-1 (tag 4) to HDMI-A-1 (tag 1): adopts tag 1, unhides floating, follows focus.
+    var msg: ?[]u8 = null;
+    try run(&wm, &seat, &.{ "send-to-output", "next" }, &msg);
+    try std.testing.expectEqual(&hdmi, win.output.?);
+    try std.testing.expectEqual(@as(u32, 1 << 0), win.tags);
+    try std.testing.expect(win.isVisible());
+    try std.testing.expectEqual(@as(u32, 0), hdmi.floating_hidden_tags);
+    try std.testing.expectEqual(&hdmi, seat.focused_output.?);
+    try std.testing.expectEqual(&win, seat.focused.?);
+
+    // A scoped window action must never fall back to the other output's focus.
+    try run(&wm, &seat, &.{ "-o", "LVDS-1", "set-view-tags", "2" }, &msg);
+    try run(&wm, &seat, &.{ "-o", "LVDS-1", "close" }, &msg);
+    try std.testing.expectEqual(1, win.tags);
+    try std.testing.expect(!win.pending_close);
+    var scoped_list: ?[]u8 = null;
+    try run(&wm, &seat, &.{ "-o", "LVDS-1", "list-windows" }, &scoped_list);
+    defer gpa.free(scoped_list.?);
+    try std.testing.expectEqualStrings("[]", scoped_list.?);
+
+    // 2. Immediately send back: returns to LVDS-1 (tag 4), clamps oversized coords into 1366x742, follows focus.
+    try run(&wm, &seat, &.{ "send-to-output", "previous" }, &msg);
+    try std.testing.expectEqual(&lvds, win.output.?);
+    try std.testing.expectEqual(@as(u32, 1 << 3), win.tags);
+    try std.testing.expect(win.isVisible());
+    try std.testing.expectEqual(&lvds, seat.focused_output.?);
+    try std.testing.expectEqual(&win, seat.focused.?);
+    try std.testing.expectEqual(@as(i32, 1366 - 800), win.float_geo.?.x);
+    try std.testing.expectEqual(@as(i32, 742 - 600), win.float_geo.?.y);
+
+    // 3. Fullscreen window sent to HDMI-A-1 syncs fullscreen_output and fullscreen_dirty.
+    win.setFullscreen(true, &lvds);
+    win.fullscreen_dirty = false;
+    try run(&wm, &seat, &.{ "send-to-output", "-no-follow", "HDMI-A-1" }, &msg);
+    try std.testing.expectEqual(&hdmi, win.output.?);
+    try std.testing.expectEqual(&hdmi, win.fullscreen_output.?);
+    try std.testing.expect(win.fullscreen_dirty);
+    try std.testing.expectEqual(&lvds, seat.focused_output.?);
+
+    // Output targeting only accepts next/previous/name (no spatial left/right/up/down).
+    try std.testing.expectError(Error.InvalidDirection, run(&wm, &seat, &.{ "focus-output", "right" }, &msg));
+    try std.testing.expectError(Error.InvalidDirection, run(&wm, &seat, &.{ "send-to-output", "left" }, &msg));
+
+    // 4. Explicit --output switches HDMI-A-1 tags independently without touching LVDS-1.
+    try run(&wm, &seat, &.{ "--output", "HDMI-A-1", "set-focused-tags", "4" }, &msg);
+    try std.testing.expectEqual(@as(u32, 4), hdmi.tags);
+    try std.testing.expectEqual(@as(u32, 1 << 3), lvds.tags);
+    try std.testing.expectError(Error.UnknownOutput, run(&wm, &seat, &.{ "--output", "NOPE-1", "set-focused-tags", "1" }, &msg));
+
+    // 5. Dead-zone nearestOutput resolves (800, 900) under LVDS-1 (768px tall) back to LVDS-1.
+    try std.testing.expectEqual(@as(?*Output, null), wm.outputAt(800, 900));
+    try std.testing.expectEqual(&lvds, wm.nearestOutput(800, 900).?);
+
+    // 6. Status JSON emits first-class outputs[] and independent per-output snapshots.
+    try run(&wm, &seat, &.{"status"}, &msg);
+    defer if (msg) |m| gpa.free(m);
+    try std.testing.expect(mem.indexOf(u8, msg.?, "\"outputs\":[") != null);
+    try std.testing.expect(mem.indexOf(u8, msg.?, "\"name\":\"LVDS-1\"") != null);
+    try std.testing.expect(mem.indexOf(u8, msg.?, "\"name\":\"HDMI-A-1\"") != null);
+
+    var out_msg: ?[]u8 = null;
+    try run(&wm, &seat, &.{ "--output", "HDMI-A-1", "status" }, &out_msg);
+    defer if (out_msg) |m| gpa.free(m);
+    try std.testing.expect(mem.indexOf(u8, out_msg.?, "\"connected\":true") != null);
+    try std.testing.expect(mem.indexOf(u8, out_msg.?, "\"name\":\"HDMI-A-1\"") != null);
+    try std.testing.expect(mem.indexOf(u8, out_msg.?, "\"tags\":4") != null);
+
+    var missing_msg: ?[]u8 = null;
+    try run(&wm, &seat, &.{ "status", "--output", "DP-9" }, &missing_msg);
+    defer if (missing_msg) |m| gpa.free(m);
+    try std.testing.expect(mem.indexOf(u8, missing_msg.?, "\"connected\":false") != null);
 }

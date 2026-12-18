@@ -21,8 +21,7 @@ const Entry = struct {
 output: *Output,
 group: *river.WorkspaceGroupV1,
 entries: [tag_count]Entry,
-pending_activate: u32 = 0,
-pending_deactivate: u32 = 0,
+pending_tags: ?u32 = null,
 
 pub fn create(mgr: *river.WorkspaceManagerV1, output: *Output) !*OutputWorkspaces {
     const gpa = output.wm.gpa;
@@ -78,41 +77,24 @@ pub fn destroy(self: *OutputWorkspaces) void {
 }
 
 pub fn applyPendingRequests(self: *OutputWorkspaces) void {
-    if (self.pending_activate != 0) {
-        const mask = self.pending_activate;
-        self.pending_activate = 0;
-        if (self.output.tags != mask) {
-            self.output.previous_tags = self.output.tags;
-            self.output.tags = mask;
-        }
-    }
-    if (self.pending_deactivate != 0) {
-        const mask = self.pending_deactivate;
-        self.pending_deactivate = 0;
-        const next = self.output.tags & ~mask;
-        if (next != 0 and next != self.output.tags) {
-            self.output.previous_tags = self.output.tags;
-            self.output.tags = next;
-        }
-    }
+    const tags = self.pending_tags orelse return;
+    self.pending_tags = null;
+    self.output.selectTags(tags);
+}
+
+fn stateForTag(active: u32, tags: Output.TagState, index: u5) river.WorkspaceV1.State {
+    const mask = @as(u32, 1) << index;
+    return .{
+        .active = (active & mask) != 0,
+        .urgent = (tags.urgent & mask) != 0,
+        .hidden = ((active | tags.occupied | tags.urgent) & mask) == 0,
+    };
 }
 
 pub fn syncState(self: *OutputWorkspaces) void {
-    var urgent_tags: u32 = 0;
-    var it = self.output.wm_stack.iterator(.forward);
-    while (it.next()) |w| {
-        if (!w.closed and w.capture_sessions > 0) {
-            urgent_tags |= w.tags;
-        }
-    }
-
+    const tags = self.output.tagState();
     for (&self.entries) |*e| {
-        const mask = @as(u32, 1) << e.index;
-        const st: river.WorkspaceV1.State = .{
-            .active = (self.output.tags & mask) != 0,
-            .urgent = (urgent_tags & mask) != 0,
-            .hidden = false,
-        };
+        const st = stateForTag(self.output.tags, tags, e.index);
         if (st != e.last_state) {
             e.last_state = st;
             e.obj.setState(st);
@@ -122,9 +104,47 @@ pub fn syncState(self: *OutputWorkspaces) void {
 
 fn workspaceListener(_: *river.WorkspaceV1, event: river.WorkspaceV1.Event, entry: *Entry) void {
     const mask = @as(u32, 1) << entry.index;
+    const self = entry.parent;
+    // Resolve a batch in delivery order and update history only once at manage_start.
     switch (event) {
-        .activate_requested => entry.parent.pending_activate = mask,
-        .deactivate_requested => entry.parent.pending_deactivate |= mask,
+        .activate_requested => self.pending_tags = mask,
+        .deactivate_requested => {
+            const tags = self.pending_tags orelse self.output.tags;
+            const next = tags & ~mask;
+            if (next != 0 and next != tags) self.pending_tags = next;
+        },
         else => {},
+    }
+}
+
+test "native requests affect one output and preserve nonempty selection and history" {
+    var out: Output = .{ .wm = undefined, .obj = undefined, .tags = 3, .previous_tags = 8 };
+    var ws: OutputWorkspaces = .{ .output = &out, .group = undefined, .entries = undefined };
+    var first: Entry = .{ .parent = &ws, .index = 0, .obj = undefined };
+    var second: Entry = .{ .parent = &ws, .index = 1, .obj = undefined };
+    workspaceListener(undefined, .deactivate_requested, &first);
+    workspaceListener(undefined, .deactivate_requested, &second);
+    try std.testing.expectEqual(3, out.tags);
+    ws.applyPendingRequests();
+    try std.testing.expectEqual(2, out.tags);
+    try std.testing.expectEqual(3, out.previous_tags);
+
+    workspaceListener(undefined, .activate_requested, &second);
+    ws.applyPendingRequests();
+    try std.testing.expectEqual(3, out.previous_tags);
+    workspaceListener(undefined, .activate_requested, &first);
+    ws.applyPendingRequests();
+    try std.testing.expectEqual(1, out.tags);
+    try std.testing.expectEqual(2, out.previous_tags);
+    try std.testing.expectEqual(null, ws.pending_tags);
+}
+
+test "native tags show active, occupied and urgent workspaces only" {
+    const tags: Output.TagState = .{ .occupied = 2, .urgent = 4, .pinned_count = 1 };
+    for (0..tag_count) |i| {
+        const state = stateForTag(1 | (1 << 8), tags, @intCast(i));
+        try std.testing.expectEqual(i == 0 or i == 8, state.active);
+        try std.testing.expectEqual(i == 2, state.urgent);
+        try std.testing.expectEqual(i >= 3 and i < 8, state.hidden);
     }
 }

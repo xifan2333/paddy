@@ -140,6 +140,55 @@ fn writeAll(fd: c.fd_t, data: []const u8) void {
     }
 }
 
+pub const StreamRequest = struct {
+    output_filter: ?[]const u8 = null,
+};
+
+/// Parses streaming subscription commands (`subscribe` or `status --stream`),
+/// supporting optional `-o` / `--output <name>` either before or after the command.
+pub fn parseStreamRequest(args: []const []const u8) ?StreamRequest {
+    var i: usize = 0;
+    var output_filter: ?[]const u8 = null;
+
+    if (args.len >= 2 and (mem.eql(u8, args[0], "--output") or mem.eql(u8, args[0], "-o"))) {
+        output_filter = args[1];
+        i = 2;
+    }
+    if (i >= args.len) return null;
+
+    if (mem.eql(u8, args[i], "subscribe")) {
+        i += 1;
+        while (i < args.len) {
+            if ((mem.eql(u8, args[i], "--output") or mem.eql(u8, args[i], "-o")) and i + 1 < args.len) {
+                output_filter = args[i + 1];
+                i += 2;
+            } else {
+                return null;
+            }
+        }
+        return .{ .output_filter = output_filter };
+    }
+
+    if (mem.eql(u8, args[i], "status")) {
+        i += 1;
+        var has_stream = false;
+        while (i < args.len) {
+            if (mem.eql(u8, args[i], "--stream")) {
+                has_stream = true;
+                i += 1;
+            } else if ((mem.eql(u8, args[i], "--output") or mem.eql(u8, args[i], "-o")) and i + 1 < args.len) {
+                output_filter = args[i + 1];
+                i += 2;
+            } else {
+                return null;
+            }
+        }
+        if (has_stream) return .{ .output_filter = output_filter };
+    }
+
+    return null;
+}
+
 /// CLI client mode: sends `args` to the running paddy daemon and writes response to stdout/stderr.
 pub fn runClient(
     gpa: mem.Allocator,
@@ -173,8 +222,7 @@ pub fn runClient(
 
     writeAll(fd, payload.items);
 
-    const is_stream = (args.len >= 1 and mem.eql(u8, args[0], "subscribe")) or
-        (args.len >= 2 and mem.eql(u8, args[0], "status") and mem.eql(u8, args[1], "--stream"));
+    const is_stream = (parseStreamRequest(args) != null);
 
     if (is_stream) {
         var buf: [2048]u8 = undefined;
@@ -215,10 +263,12 @@ pub fn runClient(
 
 fn writeFile(io: std.Io, dest: enum { stdout, stderr }, bytes: []const u8) !void {
     var buffer: [1024]u8 = undefined;
+    // Each write gets a fresh writer. Keep the descriptor offset when stdout
+    // is redirected to a file, including across subscription updates.
     var writer = switch (dest) {
         .stdout => std.Io.File.stdout(),
         .stderr => std.Io.File.stderr(),
-    }.writer(io, &buffer);
+    }.writerStreaming(io, &buffer);
     try writer.interface.writeAll(bytes);
     try writer.interface.flush();
 }
@@ -235,4 +285,15 @@ test "parseTokens NUL and whitespace modes" {
     try std.testing.expectEqual(@as(usize, 2), t2.len);
     try std.testing.expectEqualStrings("set-focused-tags", t2[0]);
     try std.testing.expectEqualStrings("4", t2[1]);
+}
+
+test "parseStreamRequest" {
+    try std.testing.expectEqual(@as(?StreamRequest, .{ .output_filter = null }), parseStreamRequest(&.{"subscribe"}));
+    try std.testing.expectEqual(@as(?StreamRequest, .{ .output_filter = "HDMI-A-1" }), parseStreamRequest(&.{ "--output", "HDMI-A-1", "subscribe" }));
+    try std.testing.expectEqual(@as(?StreamRequest, .{ .output_filter = "LVDS-1" }), parseStreamRequest(&.{ "subscribe", "-o", "LVDS-1" }));
+    try std.testing.expectEqual(@as(?StreamRequest, .{ .output_filter = null }), parseStreamRequest(&.{ "status", "--stream" }));
+    try std.testing.expectEqual(@as(?StreamRequest, .{ .output_filter = "HDMI-A-1" }), parseStreamRequest(&.{ "status", "--output", "HDMI-A-1", "--stream" }));
+    try std.testing.expectEqual(@as(?StreamRequest, .{ .output_filter = "HDMI-A-1" }), parseStreamRequest(&.{ "-o", "HDMI-A-1", "status", "--stream" }));
+    try std.testing.expectEqual(@as(?StreamRequest, null), parseStreamRequest(&.{"status"}));
+    try std.testing.expectEqual(@as(?StreamRequest, null), parseStreamRequest(&.{ "--output", "HDMI-A-1", "status" }));
 }

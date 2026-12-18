@@ -5,6 +5,7 @@ const wl = wayland.client.wl;
 const river = wayland.client.river;
 
 const command = @import("command.zig");
+const Layout = @import("Layout.zig");
 const Output = @import("Output.zig");
 const Window = @import("Window.zig");
 const Wm = @import("Wm.zig");
@@ -21,8 +22,8 @@ pub const PointerOp = union(enum) {
     none,
     move: struct {
         window: *Window,
-        start_x: i32,
-        start_y: i32,
+        start_gx: i32,
+        start_gy: i32,
     },
     resize: struct {
         window: *Window,
@@ -103,7 +104,7 @@ sent_focused: ?*Window = null,
 focus_dirty: bool = false,
 focused_output: ?*Output = null,
 output_default_dirty: bool = false,
-pending_warp: ?struct { x: i32, y: i32 } = null,
+warp_pending: bool = false,
 hovered: ?*Window = null,
 hover_changed: bool = false,
 pointer_moved: bool = false,
@@ -218,14 +219,8 @@ pub fn focusOutput(seat: *Seat, output: ?*Output, from_pointer: bool) void {
     seat.focused_output = output;
     seat.output_default_dirty = true;
     seat.focus_dirty = true;
-    if (output) |out| {
-        if (!from_pointer and seat.wm.cursor_warp != .disabled and seat.wm.wm_version >= 3) {
-            const area = out.usableArea();
-            seat.pending_warp = .{
-                .x = area.x + @divTrunc(area.width, 2),
-                .y = area.y + @divTrunc(area.height, 2),
-            };
-        }
+    if (output != null and !from_pointer and seat.wm.cursor_warp != .disabled and seat.wm.wm_version >= 3) {
+        seat.warp_pending = true;
     }
 }
 
@@ -268,11 +263,7 @@ pub fn focusWindow(seat: *Seat, target: ?*Window, from_pointer: bool) void {
             seat.focused = w;
             seat.focus_dirty = true;
             if (!from_pointer and seat.wm.cursor_warp == .on_focus_change and seat.wm.wm_version >= 3) {
-                const box = w.currentBox();
-                seat.pending_warp = .{
-                    .x = box.x + @divTrunc(box.width, 2),
-                    .y = box.y + @divTrunc(box.height, 2),
-                };
+                seat.warp_pending = true;
             }
         }
         w.focus_stack_link.remove();
@@ -295,10 +286,22 @@ pub fn commitFocus(seat: *Seat) void {
         }
     }
 
-    if (seat.pending_warp) |pos| {
-        seat.pending_warp = null;
+    if (seat.warp_pending) {
+        seat.warp_pending = false;
         if (seat.wm.wm_version >= 3) {
-            seat.obj.pointerWarp(pos.x, pos.y);
+            if (seat.focused) |w| {
+                const box = w.globalBox();
+                seat.obj.pointerWarp(
+                    box.x + @divTrunc(box.width, 2),
+                    box.y + @divTrunc(box.height, 2),
+                );
+            } else if (seat.focused_output) |out| {
+                const area = out.usableArea();
+                seat.obj.pointerWarp(
+                    area.x + @divTrunc(area.width, 2),
+                    area.y + @divTrunc(area.height, 2),
+                );
+            }
         }
     }
 
@@ -324,12 +327,45 @@ pub fn commitFocus(seat: *Seat) void {
 pub fn startPointerMove(seat: *Seat, window: *Window) void {
     if (seat.op != .none) return;
     seat.focusWindow(window, true);
+    const was_floating = window.floating;
+    const was_initialized = window.position_initialized;
+    const old_g = window.globalBox();
     window.setFloating(true);
+
+    const start_gx: i32, const start_gy: i32 = if (was_floating and was_initialized) blk: {
+        const g = window.globalBox();
+        break :blk .{ g.x, g.y };
+    } else if (!was_floating and was_initialized) blk: {
+        if (window.output) |out| {
+            const u = out.usableArea();
+            window.x = old_g.x - u.x;
+            window.y = old_g.y - u.y;
+            if (window.float_geo) |*fg| {
+                fg.x = window.x;
+                fg.y = window.y;
+            }
+        }
+        window.position_initialized = true;
+        break :blk .{ old_g.x, old_g.y };
+    } else blk: {
+        // Newly created window requesting move (e.g. tab tear-off): anchor to pointer
+        // instead of global (0, 0).
+        const gx = seat.pointer_x - @divTrunc(@max(0, window.width), 2);
+        const gy = seat.pointer_y - 16;
+        if (window.output) |out| {
+            const u = out.usableArea();
+            window.x = gx - u.x;
+            window.y = gy - u.y;
+        }
+        window.position_initialized = true;
+        break :blk .{ gx, gy };
+    };
+
     seat.obj.opStartPointer();
     seat.op = .{ .move = .{
         .window = window,
-        .start_x = window.x,
-        .start_y = window.y,
+        .start_gx = start_gx,
+        .start_gy = start_gy,
     } };
     seat.op_dx = 0;
     seat.op_dy = 0;
@@ -338,7 +374,19 @@ pub fn startPointerMove(seat: *Seat, window: *Window) void {
 pub fn startPointerResize(seat: *Seat, window: *Window, edges: river.WindowV1.Edges) void {
     if (seat.op != .none) return;
     seat.focusWindow(window, true);
+    const prev_local = window.localBox();
     window.setFloating(true);
+    if (window.float_geo == null and window.width > 0 and window.height > 0) {
+        window.x = prev_local.x;
+        window.y = prev_local.y;
+        window.float_geo = .{
+            .x = prev_local.x,
+            .y = prev_local.y,
+            .width = window.width,
+            .height = window.height,
+        };
+        window.position_initialized = true;
+    }
     window.obj.informResizeStart();
     seat.obj.opStartPointer();
     seat.op = .{ .resize = .{
@@ -442,15 +490,24 @@ pub fn manage(seat: *Seat) void {
         seat.focusOutput(seat.wm.outputs.first(), true);
     }
 
-    // Focus-follows-cursor
-    if (seat.hovered) |hov| {
-        const should_focus = switch (seat.wm.focus_follows_cursor) {
-            .disabled => false,
-            .normal => seat.hover_changed,
-            .always => seat.hover_changed or seat.pointer_moved,
-        };
-        if (should_focus and seat.op == .none) {
-            seat.focusWindow(hov, true);
+    // Focus-follows-cursor (including moving pointer onto an empty output)
+    if (seat.op == .none and seat.wm.focus_follows_cursor != .disabled) {
+        if (seat.hovered) |hov| {
+            const should_focus = switch (seat.wm.focus_follows_cursor) {
+                .disabled => false,
+                .normal => seat.hover_changed,
+                .always => seat.hover_changed or seat.pointer_moved,
+            };
+            if (should_focus) {
+                seat.focusWindow(hov, true);
+            }
+        } else if (seat.hover_changed or seat.pointer_moved) {
+            if (seat.wm.outputAt(seat.pointer_x, seat.pointer_y)) |ptr_out| {
+                if (ptr_out != seat.focused_output) {
+                    seat.focusOutput(ptr_out, true);
+                    seat.focusWindow(null, true);
+                }
+            }
         }
     }
     seat.hover_changed = false;
@@ -519,30 +576,59 @@ pub fn manage(seat: *Seat) void {
     switch (seat.op) {
         .none => {},
         .move => |m| {
-            const nx = m.start_x + seat.op_dx;
-            const ny = m.start_y + seat.op_dy;
-            m.window.x = nx;
-            m.window.y = ny;
-            if (m.window.float_geo) |*fg| {
-                fg.x = nx;
-                fg.y = ny;
+            const gx = m.start_gx + seat.op_dx;
+            const gy = m.start_gy + seat.op_dy;
+            if (m.window.output) |cur_out| {
+                const u = cur_out.usableArea();
+                m.window.x = gx - u.x;
+                m.window.y = gy - u.y;
+                if (m.window.float_geo) |*fg| {
+                    fg.x = m.window.x;
+                    fg.y = m.window.y;
+                }
             }
             if (seat.op_release) {
                 seat.obj.opEnd();
                 seat.op = .none;
-                const w_box = m.window.currentBox();
-                const cx = nx + @divTrunc(w_box.width, 2);
-                const cy = ny + @divTrunc(w_box.height, 2);
-                if (seat.wm.outputAt(cx, cy)) |dest| {
-                    if (dest != m.window.output) {
-                        if (m.window.tags != Window.TAG_ALL and (m.window.tags & Window.TAG_SCRATCHPAD) == 0) {
-                            m.window.tags = dest.tags;
-                        }
-                        if (m.window.isCollapsible()) {
-                            dest.floating_hidden_tags &= ~m.window.tags;
-                        }
-                        dest.attachWindow(m.window, dest.effectiveAttachMode(), null);
-                        seat.focusOutput(dest, true);
+                const w_box = m.window.localBox();
+                const cx = gx + @divTrunc(w_box.width, 2);
+                const cy = gy + @divTrunc(w_box.height, 2);
+
+                // Resolve destination: window center -> live pointer output -> nearest output.
+                // Prevents mismatched-resolution dead zones from stranding windows off-screen.
+                const center_out = seat.wm.outputAt(cx, cy);
+                const ptr_out = seat.wm.outputAt(seat.pointer_x, seat.pointer_y);
+                const dest = center_out orelse ptr_out orelse seat.wm.nearestOutput(cx, cy) orelse m.window.output;
+                if (dest) |d| {
+                    const dest_usable = d.usableArea();
+                    const local_x = gx - dest_usable.x;
+                    const local_y = gy - dest_usable.y;
+                    m.window.x = local_x;
+                    m.window.y = local_y;
+                    if (m.window.float_geo) |*fg| {
+                        fg.x = local_x;
+                        fg.y = local_y;
+                    } else if (m.window.width > 0 and m.window.height > 0) {
+                        m.window.float_geo = .{
+                            .x = local_x,
+                            .y = local_y,
+                            .width = m.window.width,
+                            .height = m.window.height,
+                        };
+                    }
+                    m.window.position_initialized = true;
+
+                    if (d != m.window.output) {
+                        m.window.moveToOutput(d, .{
+                            .tag_policy = .adopt_dest,
+                            .clear_former = true,
+                        });
+                        seat.focusWindow(m.window, true);
+                    } else if (center_out == null) {
+                        // Released in dead zone / past monitor edge: pull completely back on-screen.
+                        m.window.clampFloatingToOutput();
+                    } else {
+                        m.window.clampFloatingVisible();
                     }
                 }
             }
@@ -552,6 +638,7 @@ pub fn manage(seat: *Seat) void {
                 r.window.obj.informResizeEnd();
                 seat.obj.opEnd();
                 seat.op = .none;
+                r.window.clampFloatingVisible();
             } else {
                 var w = r.start_w;
                 var h = r.start_h;
@@ -569,31 +656,30 @@ pub fn manage(seat: *Seat) void {
             }
         },
         .tiled_move => |m| {
+            const px = m.start_px + seat.op_dx;
+            const py = m.start_py + seat.op_dy;
+            if (seat.wm.outputAt(px, py)) |dest| {
+                if (dest != m.window.output) {
+                    m.window.moveToOutput(dest, .{
+                        .tag_policy = .adopt_dest,
+                        .clear_former = true,
+                    });
+                    seat.focusWindow(m.window, true);
+                }
+            }
+            if (m.window.output) |out| {
+                var it = out.wm_stack.iterator(.forward);
+                while (it.next()) |cand| {
+                    if (cand == m.window or !cand.isVisible() or cand.floating or cand.fullscreen) continue;
+                    if (cand.globalBox().contains(px, py)) {
+                        m.window.wm_stack_link.swapWith(&cand.wm_stack_link);
+                        break;
+                    }
+                }
+            }
             if (seat.op_release) {
                 seat.obj.opEnd();
                 seat.op = .none;
-            } else {
-                const px = m.start_px + seat.op_dx;
-                const py = m.start_py + seat.op_dy;
-                if (seat.wm.outputAt(px, py)) |dest| {
-                    if (dest != m.window.output) {
-                        if (m.window.tags != Window.TAG_ALL and (m.window.tags & Window.TAG_SCRATCHPAD) == 0) {
-                            m.window.tags = dest.tags;
-                        }
-                        dest.attachWindow(m.window, dest.effectiveAttachMode(), null);
-                        seat.focusOutput(dest, true);
-                    }
-                }
-                if (m.window.output) |out| {
-                    var it = out.wm_stack.iterator(.forward);
-                    while (it.next()) |cand| {
-                        if (cand == m.window or !cand.isVisible() or cand.floating or cand.fullscreen) continue;
-                        if (cand.target.contains(px, py)) {
-                            m.window.wm_stack_link.swapWith(&cand.wm_stack_link);
-                            break;
-                        }
-                    }
-                }
             }
         },
         .tiled_resize => |r| {
@@ -635,11 +721,18 @@ pub fn render(seat: *Seat) void {
     switch (seat.op) {
         .none, .tiled_move, .tiled_resize => {},
         .move => |m| {
-            const nx = m.start_x + seat.op_dx;
-            const ny = m.start_y + seat.op_dy;
-            m.window.x = nx;
-            m.window.y = ny;
-            m.window.node.setPosition(nx, ny);
+            const gx = m.start_gx + seat.op_dx;
+            const gy = m.start_gy + seat.op_dy;
+            if (m.window.output) |out| {
+                const u = out.usableArea();
+                m.window.x = gx - u.x;
+                m.window.y = gy - u.y;
+            }
+            if (m.window.clipped and seat.wm.wm_version >= 2) {
+                m.window.obj.setClipBox(0, 0, 0, 0);
+                m.window.clipped = false;
+            }
+            m.window.node.setPosition(gx, gy);
         },
         .resize => |r| {
             var nx = r.start_x;
@@ -648,7 +741,12 @@ pub fn render(seat: *Seat) void {
             if (r.edges.top) ny += r.start_h - r.window.height;
             r.window.x = nx;
             r.window.y = ny;
-            r.window.node.setPosition(nx, ny);
+            if (r.window.float_geo) |*fg| {
+                fg.x = nx;
+                fg.y = ny;
+            }
+            const u: Layout.Rect = if (r.window.output) |out| out.usableArea() else .{};
+            r.window.node.setPosition(u.x + nx, u.y + ny);
         },
     }
 }
@@ -662,6 +760,7 @@ fn listener(_: *river.SeatV1, event: river.SeatV1.Event, seat: *Seat) void {
         },
         .pointer_leave => {
             seat.hovered = null;
+            seat.hover_changed = true;
         },
         .pointer_position => |ev| {
             seat.pointer_x = ev.x;
