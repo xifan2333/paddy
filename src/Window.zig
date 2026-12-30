@@ -112,7 +112,7 @@ target: Layout.Rect = .{},
 float_geo: ?Layout.Rect = null,
 /// Rule position (output-local, relative to `output.usableArea()`).
 rule_position: ?struct { x: i32, y: i32 } = null,
-rule_dimensions: ?struct { width: i32, height: i32 } = null,
+rule_dimensions: ?Rule.Dimensions = null,
 
 last_proposed_w: i32 = -1,
 last_proposed_h: i32 = -1,
@@ -530,11 +530,11 @@ pub fn applyRules(window: *Window, scope: RuleScope) void {
                 explicit_tags = t;
             },
             .dimensions => |d| {
-                window.rule_dimensions = .{ .width = d.width, .height = d.height };
+                window.rule_dimensions = d;
+                window.size_enforce = .idle;
                 if (window.float_geo) |*fg| {
                     fg.width = d.width;
                     fg.height = d.height;
-                    window.size_enforce = .idle;
                 }
             },
             .position => |p| {
@@ -793,7 +793,8 @@ fn replaceString(gpa: mem.Allocator, slot: *?[]u8, val: ?[*:0]const u8) void {
 
 fn shouldReassertPinnedSize(window: *const Window, width: i32, height: i32) bool {
     if (!window.floating or window.fullscreen) return false;
-    if (window.rule_dimensions == null) return false;
+    const rd = window.rule_dimensions orelse return false;
+    if (!rd.force) return false;
     const fg = window.float_geo orelse return false;
     const desired_w = @max(1, fg.width);
     const desired_h = @max(1, fg.height);
@@ -886,7 +887,11 @@ test "shouldReassertPinnedSize only enforces dimensions-rule floating windows" {
     // No dimensions rule: leave client-chosen floating sizes alone.
     try std.testing.expect(!shouldReassertPinnedSize(&w, 1920, 1080));
 
-    w.rule_dimensions = .{ .width = 960, .height = 540 };
+    // Dimensions rule without force is initial-only, matching River classic.
+    w.rule_dimensions = .{ .width = 960, .height = 540, .force = false };
+    try std.testing.expect(!shouldReassertPinnedSize(&w, 1920, 1080));
+
+    w.rule_dimensions = .{ .width = 960, .height = 540, .force = true };
     try std.testing.expect(!shouldReassertPinnedSize(&w, 960, 540));
     try std.testing.expect(shouldReassertPinnedSize(&w, 1920, 1080));
 

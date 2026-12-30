@@ -1155,11 +1155,16 @@ fn cmdRuleAdd(ctx: Context, args: []const []const u8, _: *?[]u8) Error!void {
             if (mask == 0) return Error.InvalidValue;
             break :blk .{ .tags = mask };
         } else if (mem.eql(u8, act_name, "dimensions")) {
-            if (act_args.len != 2) return if (act_args.len < 2) Error.NotEnoughArguments else Error.TooManyArguments;
+            if (act_args.len < 2) return Error.NotEnoughArguments;
+            if (act_args.len > 3) return Error.TooManyArguments;
             const w = fmt.parseInt(i32, act_args[0], 10) catch return Error.InvalidValue;
             const h = fmt.parseInt(i32, act_args[1], 10) catch return Error.InvalidValue;
+            const force = if (act_args.len == 3) force_blk: {
+                if (!mem.eql(u8, act_args[2], "force")) return Error.InvalidValue;
+                break :force_blk true;
+            } else false;
             if (w <= 0 or h <= 0) return Error.InvalidValue;
-            break :blk .{ .dimensions = .{ .width = w, .height = h } };
+            break :blk .{ .dimensions = .{ .width = w, .height = h, .force = force } };
         } else if (mem.eql(u8, act_name, "position")) {
             if (act_args.len != 2) return if (act_args.len < 2) Error.NotEnoughArguments else Error.TooManyArguments;
             const x = fmt.parseInt(i32, act_args[0], 10) catch return Error.InvalidValue;

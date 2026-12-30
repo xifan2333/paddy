@@ -13,11 +13,17 @@ pub const ActionKind = enum {
     output,
 };
 
+pub const Dimensions = struct {
+    width: i32,
+    height: i32,
+    force: bool = false,
+};
+
 pub const Action = union(ActionKind) {
     float: bool,
     ssd: bool,
     tags: u32,
-    dimensions: struct { width: i32, height: i32 },
+    dimensions: Dimensions,
     position: struct { x: i32, y: i32 },
     fullscreen: bool,
     output: []u8,
@@ -85,11 +91,28 @@ pub fn formatAction(self: *const Rule, gpa: mem.Allocator, buf: *std.ArrayList(u
         .float => |v| try buf.appendSlice(gpa, if (v) "float" else "no-float"),
         .ssd => |v| try buf.appendSlice(gpa, if (v) "ssd" else "csd"),
         .tags => |t| try buf.print(gpa, "tags {d}", .{t}),
-        .dimensions => |d| try buf.print(gpa, "dimensions {d} {d}", .{ d.width, d.height }),
+        .dimensions => |d| {
+            try buf.print(gpa, "dimensions {d} {d}", .{ d.width, d.height });
+            if (d.force) try buf.appendSlice(gpa, " force");
+        },
         .position => |p| try buf.print(gpa, "position {d} {d}", .{ p.x, p.y }),
         .fullscreen => |v| try buf.appendSlice(gpa, if (v) "fullscreen" else "no-fullscreen"),
         .output => |o| try buf.print(gpa, "output {s}", .{o}),
     }
+}
+
+test "formatAction includes force only when set" {
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(std.testing.allocator);
+
+    var rule: Rule = .{ .action = .{ .dimensions = .{ .width = 960, .height = 540 } } };
+    try rule.formatAction(std.testing.allocator, &list);
+    try std.testing.expectEqualStrings("dimensions 960 540", list.items);
+
+    list.clearRetainingCapacity();
+    rule.action = .{ .dimensions = .{ .width = 960, .height = 540, .force = true } };
+    try rule.formatAction(std.testing.allocator, &list);
+    try std.testing.expectEqualStrings("dimensions 960 540 force", list.items);
 }
 
 test "globMatch" {
