@@ -387,6 +387,7 @@ pub fn startPointerResize(seat: *Seat, window: *Window, edges: river.WindowV1.Ed
         };
         window.position_initialized = true;
     }
+    window.size_enforce = .idle;
     window.obj.informResizeStart();
     seat.obj.opStartPointer();
     seat.op = .{ .resize = .{

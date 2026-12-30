@@ -47,6 +47,21 @@ pub const ClipResult = union(enum) {
     outside,
 };
 
+pub const SizeEnforceState = enum {
+    idle,
+    /// `.dimensions` mismatch seen; next manage must propose the client's
+    /// current size so River's configure cache changes.
+    kick_pending,
+    /// Client-size configure sent; waiting for River's dimensions event.
+    kick_sent,
+    /// Dimensions event after kick observed; next manage must propose desired size.
+    desired_pending,
+    /// Desired-size configure sent; waiting for the client's response.
+    waiting_desired,
+    /// Client refused the desired size; stop fighting until dims match again.
+    suppressed,
+};
+
 wm: *Wm,
 id: u32,
 obj: *river.WindowV1,
@@ -101,6 +116,9 @@ rule_dimensions: ?struct { width: i32, height: i32 } = null,
 
 last_proposed_w: i32 = -1,
 last_proposed_h: i32 = -1,
+/// Progress of re-asserting a dimensions-rule floating window after a
+/// client-initiated resize.
+size_enforce: SizeEnforceState = .idle,
 
 pub fn create(wm: *Wm, river_window: *river.WindowV1) !*Window {
     const window = try wm.gpa.create(Window);
@@ -362,6 +380,7 @@ pub fn moveToOutput(window: *Window, dest: *Output, opts: MoveOutputOptions) voi
 pub fn setFloating(window: *Window, flag: bool) void {
     if (window.floating == flag) return;
     window.floating = flag;
+    window.size_enforce = .idle;
     window.tiled_dirty = true;
     if (flag) {
         if (window.output) |out| {
@@ -461,6 +480,7 @@ pub fn resizeFloating(window: *Window, dw: i32, dh: i32) void {
     fg.width = @max(50, fg.width + dw);
     fg.height = @max(50, fg.height + dh);
     window.float_geo = fg;
+    window.size_enforce = .idle;
     window.clampFloatingVisible();
 }
 
@@ -486,6 +506,7 @@ pub fn snap(window: *Window, dir: enum { left, right, up, down }) void {
     window.x = fg.x;
     window.y = fg.y;
     window.position_initialized = true;
+    window.size_enforce = .idle;
 }
 
 pub const RuleScope = enum {
@@ -513,6 +534,7 @@ pub fn applyRules(window: *Window, scope: RuleScope) void {
                 if (window.float_geo) |*fg| {
                     fg.width = d.width;
                     fg.height = d.height;
+                    window.size_enforce = .idle;
                 }
             },
             .position => |p| {
@@ -644,6 +666,25 @@ pub fn manage(window: *Window) void {
     if (!window.isVisible() or window.fullscreen) return;
 
     if (window.floating) {
+        switch (window.size_enforce) {
+            .kick_pending => {
+                // River skips xdg_toplevel configure when proposed dimensions equal
+                // its last configure_sent, even after the client resized itself.
+                // Propose the current client size first so the desired size below
+                // is actually delivered as a new configure.
+                window.proposeDimensions(@max(1, window.width), @max(1, window.height));
+                window.size_enforce = .kick_sent;
+                return;
+            },
+            .desired_pending => {
+                if (window.float_geo) |fg| {
+                    window.proposeDimensions(fg.width, fg.height);
+                }
+                window.size_enforce = .waiting_desired;
+                return;
+            },
+            else => {},
+        }
         if (window.float_geo) |fg| {
             window.proposeDimensions(fg.width, fg.height);
         } else if (window.rule_dimensions) |rd| {
@@ -750,12 +791,39 @@ fn replaceString(gpa: mem.Allocator, slot: *?[]u8, val: ?[*:0]const u8) void {
     slot.* = if (val) |v| gpa.dupe(u8, mem.span(v)) catch null else null;
 }
 
+fn shouldReassertPinnedSize(window: *const Window, width: i32, height: i32) bool {
+    if (!window.floating or window.fullscreen) return false;
+    if (window.rule_dimensions == null) return false;
+    const fg = window.float_geo orelse return false;
+    const desired_w = @max(1, fg.width);
+    const desired_h = @max(1, fg.height);
+    return width != desired_w or height != desired_h;
+}
+
 fn listener(_: *river.WindowV1, event: river.WindowV1.Event, window: *Window) void {
     switch (event) {
         .closed => window.closed = true,
         .dimensions => |ev| {
             window.width = ev.width;
             window.height = ev.height;
+            if (!window.isVisible() or window.wm.isWindowBeingResized(window) or
+                !shouldReassertPinnedSize(window, ev.width, ev.height))
+            {
+                window.size_enforce = .idle;
+            } else switch (window.size_enforce) {
+                .idle => {
+                    window.size_enforce = .kick_pending;
+                    window.wm.obj.manageDirty();
+                },
+                .kick_sent => {
+                    window.size_enforce = .desired_pending;
+                    window.wm.obj.manageDirty();
+                },
+                .waiting_desired => {
+                    window.size_enforce = .suppressed;
+                },
+                .kick_pending, .desired_pending, .suppressed => {},
+            }
         },
         .app_id => |ev| {
             replaceString(window.wm.gpa, &window.app_id, ev.app_id);
@@ -803,6 +871,36 @@ fn listener(_: *river.WindowV1, event: river.WindowV1.Event, window: *Window) vo
         },
         else => {},
     }
+}
+
+test "shouldReassertPinnedSize only enforces dimensions-rule floating windows" {
+    var w: Window = .{
+        .wm = undefined,
+        .id = 0,
+        .obj = undefined,
+        .node = undefined,
+        .floating = true,
+        .float_geo = .{ .x = 0, .y = 0, .width = 960, .height = 540 },
+    };
+
+    // No dimensions rule: leave client-chosen floating sizes alone.
+    try std.testing.expect(!shouldReassertPinnedSize(&w, 1920, 1080));
+
+    w.rule_dimensions = .{ .width = 960, .height = 540 };
+    try std.testing.expect(!shouldReassertPinnedSize(&w, 960, 540));
+    try std.testing.expect(shouldReassertPinnedSize(&w, 1920, 1080));
+
+    // User-resized floating geometry becomes the desired size.
+    w.float_geo = .{ .x = 0, .y = 0, .width = 1200, .height = 700 };
+    try std.testing.expect(!shouldReassertPinnedSize(&w, 1200, 700));
+    try std.testing.expect(shouldReassertPinnedSize(&w, 960, 540));
+
+    // Fullscreen and tiled windows are not constrained by the float rule.
+    w.fullscreen = true;
+    try std.testing.expect(!shouldReassertPinnedSize(&w, 1920, 1080));
+    w.fullscreen = false;
+    w.floating = false;
+    try std.testing.expect(!shouldReassertPinnedSize(&w, 1920, 1080));
 }
 
 test "clampLocalOrigin keeps window inside output usable area" {

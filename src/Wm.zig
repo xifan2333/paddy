@@ -577,6 +577,17 @@ fn isWindowDragged(wm: *Wm, w: *Window) bool {
     return false;
 }
 
+pub fn isWindowBeingResized(wm: *Wm, w: *Window) bool {
+    var sit = wm.seats.iterator(.forward);
+    while (sit.next()) |s| {
+        switch (s.op) {
+            .resize => |r| if (r.window == w) return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
 fn listener(_: *river.WindowManagerV1, event: river.WindowManagerV1.Event, wm: *Wm) void {
     switch (event) {
         .unavailable => {
